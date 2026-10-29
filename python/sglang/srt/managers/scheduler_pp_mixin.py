@@ -267,8 +267,8 @@ class SchedulerPPMixin:
 
         # PD additional state initialization
         tmbs = [None] * self.pp_loop_size
-        transferred_rids: List[str] = []
-        release_rids: Optional[List[str]] = None
+        transferred_rids: Dict[str, bool] = {}
+        release_rids: Optional[Dict[str, bool]] = None
         send_transfer_work = []
         send_release_work = []
 
@@ -639,26 +639,30 @@ class SchedulerPPMixin:
         self.waiting_queue.extend(reqs)
 
     @scheduler_stage_method(SCHEDULER_STAGE_PD_CONSENSUS)
-    def _pp_pd_get_prefill_transferred_ids(self: Scheduler):
+    def _pp_pd_get_prefill_transferred_ids(self: Scheduler) -> Dict[str, bool]:
+        """Return {rid: failed} for transfers concluded on every stage so far."""
         # Keep the PP receive before local TP/CP collectives, as in get_rids.
         if not self.pp_group.is_first_rank:
-            prev_transferred_rids = self._pp_recv_pyobj_from_prev_stage()
+            prev_transferred = self._pp_recv_pyobj_from_prev_stage()
 
-        # A peer's Failed poll does not prove this stage stopped reading source
-        # buffers. Establish source/GPU drain before publishing the release ID;
-        # otherwise one stage can retire it while another retains it forever,
-        # since later PP intersections no longer contain the retired request.
+        # Publish only after this stage's source reads and GPU work have drained.
         polls = self.poll_prefill_transfer_releasable(
             self.disagg_prefill_inflight_queue
         )
-        transferred_rids = [
-            req.rid
+        curr_transferred = {
+            req.rid: poll == KVPoll.Failed
             for req, poll in zip(self.disagg_prefill_inflight_queue, polls)
             if poll in (KVPoll.Success, KVPoll.Failed)
-        ]
+        }
         if self.pp_group.is_first_rank:
-            return transferred_rids
-        return list(set(prev_transferred_rids) & set(transferred_rids))
+            return curr_transferred
+        # A late abort can fail a later stage after an earlier sender succeeded.
+        # All stages must release the same requests with the same outcome.
+        return {
+            rid: prev_transferred[rid] or rid_failed
+            for rid, rid_failed in curr_transferred.items()
+            if rid in prev_transferred
+        }
 
     def _pp_pd_send_consensus_bootstrapped_ids(
         self: Scheduler,
@@ -686,10 +690,10 @@ class SchedulerPPMixin:
     @scheduler_stage_method(SCHEDULER_STAGE_PD_CONSENSUS)
     def _pp_pd_send_consensus_release_ids(
         self: Scheduler,
-        tmbs: List[List[str]],
+        tmbs: List[Optional[List[str] | Dict[str, bool]]],
         next_first_rank_mb_id: int,
-        release_rids: List[str],
-        transferred_rids: List[str],
+        release_rids: Optional[List[str] | Dict[str, bool]],
+        transferred_rids: List[str] | Dict[str, bool],
     ):
         send_release_work = []
         if self.pp_group.is_last_rank:

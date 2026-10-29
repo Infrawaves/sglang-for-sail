@@ -101,7 +101,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
             self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
 
 
-def _poll_queue(scheduler):
+def _poll_queue(scheduler, rids_to_check=None):
     with (
         patch(
             "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
@@ -109,7 +109,7 @@ def _poll_queue(scheduler):
         ),
         patch("sglang.srt.disaggregation.prefill.dist.all_reduce"),
     ):
-        return scheduler.process_disagg_prefill_inflight_queue()
+        return scheduler.process_disagg_prefill_inflight_queue(rids_to_check)
 
 
 def _drain(scheduler, req):
@@ -449,6 +449,21 @@ class TestPrefillCompleteResult(CustomTestCase):
 
 
 class TestPrefillSourceDrain(CustomTestCase):
+    @patch("sglang.srt.disaggregation.prefill.release_kv_cache", side_effect=_free_req)
+    def test_pp_peer_failure_overrides_local_success(self, release):
+        scheduler = _Scheduler()
+        req = _Req(inflight_middle_chunks=0)
+        req.to_finish = None
+        req.pending_bootstrap = False
+        req.disagg_kv_sender.poll.return_value = KVPoll.Success
+        req.disagg_kv_sender.is_source_release_safe.return_value = True
+        scheduler.disagg_prefill_inflight_queue = [req]
+
+        self.assertEqual(_poll_queue(scheduler, {req.rid: True}), [req])
+        self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+        self.assertTrue(req.skip_radix_cache_insert)
+        release.assert_called_once()
+
     @patch("sglang.srt.disaggregation.prefill.release_kv_cache", side_effect=_free_req)
     def test_peer_failure_does_not_free_a_local_transfer(self, release):
         scheduler = _Scheduler()
