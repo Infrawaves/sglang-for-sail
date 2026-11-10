@@ -171,7 +171,8 @@ def _make_router() -> MultiDetokenizerRouter:
     router = MultiDetokenizerRouter.__new__(MultiDetokenizerRouter)
     router.ipc_name_list = ["detok-a", "detok-b"]
     router.num_workers = 2
-    router._pick = lambda key: {
+    # Routing key is (rid, return address); these cases pin by address.
+    router._pick = lambda rid, key: {
         "worker-a": "detok-a",
         "worker-b": "detok-b",
     }[key]
@@ -432,7 +433,7 @@ class TestMultiTokenizerMixin(CustomTestCase):
         output = _make_batch_str_output()
         output.http_worker_ipcs = [None, None]
         router = _make_router()
-        router._pick = lambda key: f"detok-for-{key}"
+        router._pick = lambda rid, key: f"detok-for-{rid or key}"
         sent = []
         router._send = lambda target, obj: sent.append(
             (target, obj.rids, obj.http_worker_ipcs)
@@ -451,7 +452,7 @@ class TestMultiTokenizerMixin(CustomTestCase):
     def test_router_broadcasts_logging_config_and_routes_single_req_by_rid(self):
         router = _make_router()
         router.recv_from_scheduler = object()
-        router._pick = lambda key: f"detok-for-{key}"
+        router._pick = lambda rid, key: f"detok-for-{rid or key}"
         sent = []
         router._send = lambda target, obj: sent.append((target, type(obj).__name__))
 
