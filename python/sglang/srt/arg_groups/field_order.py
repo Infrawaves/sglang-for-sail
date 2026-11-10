@@ -560,5 +560,10 @@ POSITIONAL_FIELD_ORDER = (
     "dcp_kv_layout",
     "max_parallel_samples",
     "max_batch_outputs",
+    "enable_cache_accounting",
+    "cache_redis_url",
+    "cache_namespace",
+    "cache_timeout",
+    "cache_redis_cluster",
 )
 # fmt: on

@@ -95,6 +95,7 @@ from sglang.srt.entrypoints.ollama.serving import OllamaServing
 from sglang.srt.entrypoints.openai.chat_encoding_adapters import native_text_parser
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
+    ChatCompletionResponse,
     ClassifyRequest,
     CompletionRequest,
     DecisionRequest,
@@ -104,6 +105,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ModelCard,
     ModelList,
     ResponsesRequest,
+    ResponsesResponse,
     ScoringRequest,
     TokenizeRequest,
     V1RerankReqInput,
@@ -476,6 +478,11 @@ async def lifespan(fast_api_app: FastAPI):
         # Start the HTTP server
         yield
     finally:
+        close_cache = getattr(
+            _global_state.tokenizer_manager, "close_cache_accounting", None
+        )
+        if close_cache is not None:
+            await close_cache()
         request_preprocessor = getattr(
             _global_state.tokenizer_manager, "process_request_preprocessor", None
         )
@@ -528,6 +535,10 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[
+        "Msh-Usage-Cache-Write-Tokens-5m",
+        "Msh-Usage-Cache-Write-Tokens-1h",
+    ],
 )
 
 if envs.SGLANG_ENABLE_REQUEST_DECOMPRESSION.get():
@@ -1905,11 +1916,18 @@ async def openai_v1_chat_completions(
     request: ChatCompletionRequest, raw_request: Request
 ):
     """OpenAI-compatible chat completion endpoint."""
-    return model_json_response(
-        await raw_request.app.state.openai_serving_chat.handle_request(
-            request, raw_request
-        )
+    result = await raw_request.app.state.openai_serving_chat.handle_request(
+        request, raw_request
     )
+    if (
+        isinstance(result, ChatCompletionResponse)
+        and result.usage.cache_usage is not None
+    ):
+        return ORJSONResponse(
+            content=result.model_dump(mode="json"),
+            headers=result.usage.cache_usage.response_headers(),
+        )
+    return model_json_response(result)
 
 
 @app.post(
@@ -2110,6 +2128,16 @@ async def v1_responses_request(request: ResponsesRequest, raw_request: Request):
             result,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+        )
+
+    if (
+        isinstance(result, ResponsesResponse)
+        and result.usage is not None
+        and result.usage.cache_usage is not None
+    ):
+        return ORJSONResponse(
+            content=result.model_dump(mode="json"),
+            headers=result.usage.cache_usage.response_headers(),
         )
 
     return result
