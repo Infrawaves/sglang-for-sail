@@ -557,5 +557,8 @@ POSITIONAL_FIELD_ORDER = (
     "enable_hrrn_prefill_chunk_limit",
     "enable_hicache_diagnostic_metrics",
     "enable_mla_hicache_per_node",
+    "dcp_kv_layout",
+    "max_parallel_samples",
+    "max_batch_outputs",
 )
 # fmt: on
