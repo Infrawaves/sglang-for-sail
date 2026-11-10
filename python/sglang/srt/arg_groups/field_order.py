@@ -555,5 +555,6 @@ POSITIONAL_FIELD_ORDER = (
     "aux_hidden_state_capture",
     "return_aux_hidden_state_layer_ids",
     "enable_hrrn_prefill_chunk_limit",
+    "enable_hicache_diagnostic_metrics",
 )
 # fmt: on
