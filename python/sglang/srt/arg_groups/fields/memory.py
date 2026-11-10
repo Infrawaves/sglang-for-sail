@@ -237,6 +237,10 @@ class Memory(msgspec.Struct):
         bool,
         "Load replicated MLA KV on rank 0 and broadcast each layer with the Mooncake linker.",
     ] = False
+    enable_mla_hicache_per_node: A[
+        bool,
+        "Keep one HiCache host copy of replicated MLA KV per node instead of per rank.",
+    ] = False
 
     # -------------------------------------------------------------------------
     # Hierarchical sparse attention

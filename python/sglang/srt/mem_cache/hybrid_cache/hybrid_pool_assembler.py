@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional
 
+import torch.distributed as dist
+
+from sglang.srt.mem_cache.device_pool_info import MLASplitBuffers
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -25,6 +29,9 @@ from sglang.srt.mem_cache.memory_pool_host import (
     LogicalHostPool,
 )
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
+from sglang.srt.mem_cache.mla_host_node_leader import (
+    maybe_create_node_leader_context,
+)
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.common import get_allocator_type
 from sglang.srt.mem_cache.pool_host.host_pool_decl import HostPoolDecl
@@ -33,7 +40,7 @@ from sglang.srt.mem_cache.pool_host.mha import (
     MHATokenToKOnlyPoolHost,
     get_mha_host_pool_cls,
 )
-from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.pool_host.mla import MLAHostAllocation, MLATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.page_interleave import (
     PageInterleaveHostPool,
 )
@@ -170,6 +177,10 @@ def build_kv_host_pool(
     host_size: Optional[float] = None,
     mtp_draft_device_pools: tuple[Any, ...] = (),
     pool_label: str = "kv",
+    is_dummy: bool = False,
+    capacity_multiplier: int = 1,
+    host_allocator: Optional[Any] = None,
+    host_buffer_read_only: bool = False,
 ):
     if use_mla is None:
         use_mla = is_mla_pool(kv_pool)
@@ -190,6 +201,10 @@ def build_kv_host_pool(
             kv_pool=kv_pool, drafts=mtp_draft_device_pools, use_mla=use_mla
         )
     kwargs = {}
+    if host_allocator is not None:
+        kwargs["host_allocator"] = host_allocator
+    if host_buffer_read_only:
+        kwargs["host_buffer_read_only"] = True
     if override_kv_cache_dim is not None:
         kwargs["override_kv_cache_dim"] = override_kv_cache_dim
     if use_mla:
@@ -213,6 +228,17 @@ def build_kv_host_pool(
         )
     else:
         kwargs.update(mha_kwargs)
+    if is_dummy:
+        # Broadcast follower: same token capacity, no retained host data mapping.
+        # v0.5.23 selects the allocator-only MLA pool by its input type.
+        assert use_mla, "only the MLA host pool has an allocator-only mode"
+        host_input = _mla_host_allocation(
+            host_input,
+            kwargs.pop("draft_buffer_infos"),
+            kwargs["target_layer_num"],
+            override_kv_cache_dim,
+            get_memory().hicache_mem_layout,
+        )
     parallel = get_parallel()
     if parallel.dcp_enabled:
         assert use_mla, (
@@ -221,10 +247,11 @@ def build_kv_host_pool(
         )
         kwargs["dcp_size"] = parallel.attn_dcp_size
         kwargs["dcp_rank"] = parallel.attn_dcp_rank
+    host_size = get_memory().hicache_size if host_size is None else host_size
     host_pool = kv_host_pool_cls(
         host_input,
-        get_memory().hicache_ratio,
-        get_memory().hicache_size if host_size is None else host_size,
+        get_memory().hicache_ratio * capacity_multiplier,
+        host_size * capacity_multiplier,
         page_size,
         get_memory().hicache_mem_layout,
         allocator_type=_get_allocator_type(),
@@ -234,6 +261,38 @@ def build_kv_host_pool(
     if isinstance(kv_pool, PageInterleaveKVPoolMixin):
         return PageInterleaveHostPool(host_pool, kv_pool.placement)
     return host_pool
+
+
+def _mla_host_allocation(
+    buffer_info, draft_buffer_infos, target_layer_num, override_kv_cache_dim, layout
+) -> MLAHostAllocation:
+    """Allocator-only geometry sized like the real MLA host pool of this rank, so a
+    follower's share matches the leader's per-rank share."""
+    kv_cache_dim = override_kv_cache_dim or (
+        buffer_info.kv_lora_rank + buffer_info.qk_rope_head_dim
+    )
+    itemsize = buffer_info.dtype.itemsize
+    layer_num = target_layer_num + len(draft_buffer_infos)
+    size_per_token = kv_cache_dim * itemsize * layer_num
+    native = buffer_info.buffers
+    if (
+        isinstance(native, MLASplitBuffers)
+        and layout == "page_first_kv_split"
+        and native.index_k is not None
+    ):
+        index_layers = len(native.index_layer_indices)
+        size_per_token += native.index_width * itemsize * index_layers
+        if native.index_scales is not None:
+            size_per_token += 4 * index_layers
+    return MLAHostAllocation(
+        dtype=buffer_info.dtype,
+        kv_lora_rank=buffer_info.kv_lora_rank,
+        qk_rope_head_dim=buffer_info.qk_rope_head_dim,
+        kv_cache_dim=kv_cache_dim,
+        size_per_token=size_per_token,
+        draft_layer_num=len(draft_buffer_infos),
+        packed_fp8=buffer_info.packed_fp8,
+    )
 
 
 def _split_hicache_size(
@@ -1328,13 +1387,47 @@ def build_hybrid_mamba_stack(
             for b in pool.qsa_compressed_k_buffer_pool
         )
         kv_host_size *= kv_bytes / (kv_bytes + index_bytes)
-    kv_host_pool = build_kv_host_pool(
+    sidecar_pools = [c.decl.pool_name for c in config.pools[1:]]
+    if get_memory().enable_mla_hicache_per_node and sidecar_pools:
+        # Sidecars (e.g. the K3.1 DSA indexer) size off the anchor MLA host pool
+        # but have no leader/follower split or broadcast yet. Rank-independent,
+        # so every rank raises before the WORLD collectives below.
+        raise ValueError(
+            "--enable-mla-hicache-per-node does not support HiCache sidecar pools "
+            f"yet ({', '.join(str(name.value) for name in sidecar_pools)})."
+        )
+    # WORLD-collective on every rank, before host allocation: it decides whether
+    # this rank's MLA host pool is real, allocator-only or mapped from the leader.
+    node_leader = maybe_create_node_leader_context(
         kv_pool=kv_pool,
-        page_size=params.page_size,
-        use_mla=use_mla,
-        host_size=kv_host_size,
-        mtp_draft_device_pools=root.packed_draft_device_pools,
+        full_layer_mapping=full_layer_mapping,
+        tp_cache_group=params.tp_cache_group,
+        draft_pools=root.packed_draft_device_pools,
     )
+    with (
+        node_leader.leader_budget_scope()
+        if node_leader is not None
+        else contextlib.nullcontext()
+    ):
+        kv_host_pool = build_kv_host_pool(
+            kv_pool=kv_pool,
+            page_size=params.page_size,
+            use_mla=use_mla,
+            host_size=kv_host_size,
+            mtp_draft_device_pools=root.packed_draft_device_pools,
+            capacity_multiplier=(
+                1 if node_leader is None else node_leader.capacity_multiplier
+            ),
+            is_dummy=node_leader is not None and node_leader.is_follower,
+            host_allocator=None
+            if node_leader is None
+            else node_leader.shared_allocator,
+            host_buffer_read_only=node_leader is not None and node_leader.is_follower,
+        )
+    if node_leader is not None:
+        # Mamba's budget check must observe the leader's completed MLA pin.
+        # Use Gloo: pinning can outlast the NCCL watchdog.
+        dist.barrier(group=params.tp_cache_group)
     # MambaPoolHost only supports page_first_direct; the global layout may be
     # page_first_kv_split (e.g. MLA + KDA hybrid on NPU). The Mamba/KDA state
     # pool has no separate K/V buffers, so kv_split does not apply; override
@@ -1408,6 +1501,7 @@ def build_hybrid_mamba_stack(
         transfer_layer_id_max=transfer_layer_id_max,
         enable_storage_metrics=enable_storage_metrics,
         host_memory_mode=get_memory().hicache_host_memory_mode,
+        node_leader_broadcast=None if node_leader is None else node_leader.broadcast,
     )
     return host_pool_group, cache_controller, config
 
@@ -2561,6 +2655,14 @@ def attach_hybrid_pool_to_unified_cache(
         kvcache = params.token_to_kv_pool_allocator.get_kvcache()
         components = set(cache.components.keys())
         strategy = _select_strategy(kvcache, components)
+        # Rank-independent: every rank rejects before any stack collective.
+        if get_memory().enable_mla_hicache_per_node and not isinstance(
+            strategy, _MambaStrategy
+        ):
+            raise ValueError(
+                "--enable-mla-hicache-per-node supports only hybrid MLA + "
+                f"Mamba/KDA HiCache stacks; got {type(strategy).__name__}."
+            )
         result = strategy.build(
             cache=cache,
             kvcache=kvcache,
