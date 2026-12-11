@@ -1,5 +1,6 @@
+import functools
 import logging
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, Optional, Tuple
 
 import torch
@@ -1143,3 +1144,144 @@ def _sanity_check_input(x_fp8: Tuple[torch.Tensor, torch.Tensor]):
 
     x_scale_ceil = ceil_to_ue8m0(x_scale)
     assert torch.all(x_scale == x_scale_ceil), f"{x_scale=} {x_scale_ceil=}"
+
+
+def get_mxfp4_nopad_config(m: int, n: int, k: int, num_groups: int, configs=None):
+    if configs is not None:
+        return configs
+    return tuner.get_deep_gemm_config(
+        m, n, k, num_groups=num_groups, nopad=True, dtype="fp4"
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _fc2_combine_max_num_sms() -> Optional[int]:
+    if not _is_sail:
+        return None
+    num_sms = torch.cuda.get_device_properties(device="cuda").multi_processor_count
+    reserved_num_sms = max(
+        envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FC2_COMBINE_RESERVED_SMS.get(), 0
+    )
+    return max(1, num_sms - reserved_num_sms)
+
+
+@contextmanager
+def _configure_fc2_combine_deep_gemm_num_sms():
+    max_num_sms = _fc2_combine_max_num_sms()
+    if max_num_sms is None:
+        yield
+        return
+
+    current_num_sms = deep_gemm.get_num_sms()
+    # Stay under an outer context's budget instead of claiming SMs back from it.
+    target_num_sms = min(max_num_sms, current_num_sms)
+    if target_num_sms == current_num_sms:
+        yield
+        return
+
+    deep_gemm.set_num_sms(target_num_sms)
+    try:
+        yield
+    finally:
+        deep_gemm.set_num_sms(current_num_sms)
+
+
+def moe_align_block_size_with_topk(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    topk_ids: torch.Tensor,
+    perchannel_quant: bool = False,
+    configs=None,
+    enable_act_and_quant_fusing: bool = False,
+    *,
+    lhs_scale_group_size: int = 0,
+    rhs_scale_block_size: int = 0,
+):
+    assert _is_sail, f"only ppu deepgemm support {__name__}"
+
+    if A.dtype == torch.uint8:
+        m, k = A.shape
+        num_groups, n, _ = B.shape
+        best_config = get_mxfp4_nopad_config(m, n, k, num_groups, configs)
+        hook = compile_utils.deep_gemm_execution_hook(
+            m,
+            n,
+            k,
+            num_groups,
+            compile_utils.DeepGemmKernelType.MOE_ALIGN_BLOCK_SIZE_WITH_TOPK_FP4,
+        )
+    else:
+        best_config = configs
+        hook = nullcontext()
+
+    with hook:
+        return deep_gemm.moe_align_block_size_with_topk(
+            A,
+            B,
+            topk_ids,
+            perchannel_quant=perchannel_quant,
+            config=best_config,
+            enable_act_and_quant_fusing=enable_act_and_quant_fusing,
+            lhs_scale_group_size=lhs_scale_group_size,
+            rhs_scale_block_size=rhs_scale_block_size,
+        )
+
+
+def moe_align_fp4_block_m(
+    A: torch.Tensor, B: torch.Tensor, topk_ids: torch.Tensor, configs=None
+) -> int:
+    # The autotuner specializes the tile and thus the two returned map shapes.
+    # Guard these host sizes before giving them to its memoized config lookup.
+    m, k = map(int, A.shape)
+    num_groups, n, _ = map(int, B.shape)
+    config = get_mxfp4_nopad_config(m, n, k, num_groups, configs)
+    if config is not None:
+        return config[1]
+    # FakeTensor supplies shapes only. Match the tile selected for this PPU.
+    with torch.cuda.device(A.device):
+        return deep_gemm.get_moe_align_fp4_block_m(
+            int(topk_ids.numel()), n, k, num_groups
+        )
+
+
+def grouped_gemm_nt_f4f4bf16_fc2_combine(
+    lhs: Tuple[torch.Tensor, torch.Tensor],
+    rhs: Tuple[torch.Tensor, torch.Tensor],
+    m_rows: torch.Tensor,
+    padded_expert_offsets: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    sorted_topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    accumulator: torch.Tensor,
+    out: torch.Tensor,
+    barrier_counters: torch.Tensor,
+    routed_scaling_factor: float,
+    configs=None,
+    *,
+    layout_ready_event: Optional[torch.cuda.Event] = None,
+):
+    assert _is_sail, f"only ppu deepgemm support {__name__}"
+
+    m, k = lhs[0].shape
+    num_groups, n, _ = rhs[0].shape
+    best_config = get_mxfp4_nopad_config(m, n, k, num_groups, configs)
+    kernel_type = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_FC2_COMBINE
+    with (
+        _configure_fc2_combine_deep_gemm_num_sms(),
+        compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type),
+    ):
+        deep_gemm.m_grouped_fp4_gemm_nt_fc2_combine(
+            lhs,
+            rhs,
+            m_rows,
+            padded_expert_offsets,
+            sorted_token_ids,
+            sorted_topk_ids,
+            topk_weights,
+            accumulator,
+            out,
+            barrier_counters,
+            routed_scaling_factor,
+            layout_ready_event=layout_ready_event,
+            configs=best_config,
+        )

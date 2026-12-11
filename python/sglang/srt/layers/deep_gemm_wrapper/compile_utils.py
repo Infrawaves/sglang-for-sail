@@ -168,6 +168,8 @@ class DeepGemmKernelType(IntEnum):
     GROUPED_GEMM_NT_F8F4BF16_NOPAD = auto()
     GROUPED_GEMM_NT_F8F4BF16_MASKED = auto()
     GROUPED_GEMM_NT_F8F4BF16_FUSED = auto()
+    MOE_ALIGN_BLOCK_SIZE_WITH_TOPK_FP4 = auto()
+    GROUPED_GEMM_NT_F4F4BF16_FC2_COMBINE = auto()
 
 
 _INITIALIZATION_DICT: Dict[Tuple[DeepGemmKernelType, int, int, int], bool] = dict()
@@ -406,6 +408,8 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F4BF16_NOPAD: _GroupedNopadWarmupExecutor_w4a8,
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F4BF16_MASKED: _GroupedMaskedWarmupExecutor_w4a8,
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F4BF16_FUSED: _GroupedFusedWarmupExecutor_w4a8,
+            DeepGemmKernelType.MOE_ALIGN_BLOCK_SIZE_WITH_TOPK_FP4: _MoeAlignWithTopkWarmupExecutor_fp4,
+            DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_FC2_COMBINE: _GroupedFc2CombineWarmupExecutor_fp4,
         }[kernel_type](**kwargs)
 
     @staticmethod
@@ -564,6 +568,7 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
             DeepGemmKernelType.GROUPED_GEMM_NT_BF16I4BF16_MMA_FUSED,
             DeepGemmKernelType.GROUPED_GEMM_NT_BF16I4BF16_FUSED,
             DeepGemmKernelType.GROUPED_GEMM_NT_BF16I4BF16_VALU_FUSED,
+            DeepGemmKernelType.MOE_ALIGN_BLOCK_SIZE_WITH_TOPK_FP4,
         ]:
             # moe_align output memory (all int32)
             _BLOCK_M_MIN = 16  # min block_m config, used for conservative upper bound of max_num_m_blocks
@@ -643,6 +648,10 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
                     + max_m * n * 2
                     + _moe_align_mem
                 ) / _GB
+            elif kernel_type == DeepGemmKernelType.MOE_ALIGN_BLOCK_SIZE_WITH_TOPK_FP4:
+                return (
+                    max_m * k + num_groups * n * k + max_m * 8 + _moe_align_mem
+                ) / _GB
             elif kernel_type in [DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_FUSED]:
                 _GROUP_SIZE = 32  # k is came from quanted tensor
                 # lhs(uint8) + lhs_scale(uint16 groupwise) + rhs(uint8) + rhs_scale(uint16 groupwise) + out(bf16)
@@ -668,6 +677,16 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
                     + max_m * n * 2
                     + _moe_align_mem
                 ) / _GB
+        elif kernel_type == DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_FC2_COMBINE:
+            _GROUP_SIZE = 32
+            return (
+                max_m * k
+                + max_m * ceil_div(k, _GROUP_SIZE) * 2
+                + num_groups * n * k
+                + num_groups * n * ceil_div(k, _GROUP_SIZE) * 2
+                + max_m * n * 6  # accumulator(fp32) + out(bf16)
+                + max_m * 4  # topk_weights(fp32)
+            ) / _GB
         else:
             raise ValueError(f"Invalid kernel type: {kernel_type}")
 
@@ -1726,3 +1745,82 @@ class _GroupedFusedWarmupExecutor_w4a8(_GroupedNopadWarmupExecutor_w4a8):
             aligned_num_m_blocks,
             config,
         )
+
+
+class _MoeAlignWithTopkWarmupExecutor_fp4(_BaseWarmupExecutor):
+    def __init__(self, max_m: int, n: int, k: int, num_groups: int):
+        super().__init__(max_m, n, k, num_groups)
+
+    def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
+        self.lhs_q = torch.zeros((max_m, k), device="cuda", dtype=torch.uint8)
+        self.rhs_q = torch.zeros((num_groups, n, k), device="cuda", dtype=torch.uint8)
+        # topk=2 covers both single-block (<=16384) and multi-block (>16384) paths.
+        self.topk_ids = torch.zeros((max_m, 2), device="cuda", dtype=torch.int32)
+
+    def execute(self, m):
+        from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
+            get_mxfp4_nopad_config,
+        )
+
+        num_groups, n, k = self.rhs_q.shape
+        config = get_mxfp4_nopad_config(m, n, k, num_groups)
+        deep_gemm.moe_align_block_size_with_topk(
+            self.lhs_q[:m],
+            self.rhs_q,
+            self.topk_ids[:m],
+            perchannel_quant=False,
+            config=config,
+        )
+
+
+class _GroupedFc2CombineWarmupExecutor_fp4(_BaseWarmupExecutor):
+    def __init__(self, max_m: int, n: int, k: int, num_groups: int):
+        super().__init__(max_m, n, k, num_groups)
+
+    def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
+        self.scale_k = ceil_div(k, 32)
+        self.lhs_q = torch.zeros((max_m, k), device="cuda", dtype=torch.uint8)
+        self.lhs_s = torch.full(
+            (max_m * self.scale_k,), 0x7F7F, device="cuda", dtype=torch.uint16
+        )
+        self.rhs_q = torch.zeros((num_groups, n, k), device="cuda", dtype=torch.uint8)
+        self.rhs_s = torch.full(
+            (num_groups, self.scale_k, n), 0x7F7F, device="cuda", dtype=torch.uint16
+        ).transpose(1, 2)
+        self.weights = torch.ones((max_m, 1), device="cuda", dtype=torch.float32)
+        self.accumulator = torch.empty((max_m, n), device="cuda", dtype=torch.float32)
+        self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
+        self.m_rows = torch.zeros((num_groups,), device="cuda", dtype=torch.int32)
+        self.m_rows[-1] = 1
+        self.padded_expert_offsets = torch.zeros_like(self.m_rows)
+        self.sorted_token_ids = torch.full(
+            (256,), -1, device="cuda", dtype=torch.int32
+        )
+        self.sorted_topk_ids = torch.full_like(self.sorted_token_ids, -1)
+        self.sorted_token_ids[0] = 0
+        self.sorted_topk_ids[0] = 0
+        self.barrier_counters = torch.zeros((2,), device="cuda", dtype=torch.int32)
+
+    def execute(self, m):
+        from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
+            _configure_fc2_combine_deep_gemm_num_sms,
+            get_mxfp4_nopad_config,
+        )
+
+        num_groups, n, k = self.rhs_q.shape
+        lhs_s = self.lhs_s[: m * self.scale_k].view(self.scale_k, m).t()
+        config = get_mxfp4_nopad_config(m, n, k, num_groups)
+        with _configure_fc2_combine_deep_gemm_num_sms():
+            deep_gemm.m_grouped_fp4_gemm_nt_fc2_combine(
+                (self.lhs_q[:m], lhs_s),
+                (self.rhs_q, self.rhs_s),
+                self.m_rows,
+                self.padded_expert_offsets,
+                self.sorted_token_ids,
+                self.sorted_topk_ids,
+                self.weights[:m],
+                self.accumulator[:m],
+                self.out[:m],
+                self.barrier_counters,
+                configs=config,
+            )

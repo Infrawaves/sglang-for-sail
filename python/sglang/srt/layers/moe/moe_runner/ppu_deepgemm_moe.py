@@ -164,6 +164,58 @@ def grouped_gemm_nt_f4f4bf16_nopad(
     )
 
 
+def grouped_gemm_nt_f4f4bf16_fc2_combine_fake(
+    A: torch.Tensor,
+    As: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    m_rows: torch.Tensor,
+    padded_expert_offsets: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    sorted_topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    accumulator: torch.Tensor,
+    out: torch.Tensor,
+    barrier_counters: torch.Tensor,
+    routed_scaling_factor: float,
+) -> None:
+    return
+
+
+@register_custom_op(
+    mutates_args=["accumulator", "out", "barrier_counters"],
+    fake_impl=grouped_gemm_nt_f4f4bf16_fc2_combine_fake,
+)
+def grouped_gemm_nt_f4f4bf16_fc2_combine(
+    A: torch.Tensor,
+    As: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    m_rows: torch.Tensor,
+    padded_expert_offsets: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    sorted_topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    accumulator: torch.Tensor,
+    out: torch.Tensor,
+    barrier_counters: torch.Tensor,
+    routed_scaling_factor: float,
+) -> None:
+    deep_gemm_wrapper.grouped_gemm_nt_f4f4bf16_fc2_combine(
+        (A, As),
+        (B, Bs),
+        m_rows,
+        padded_expert_offsets,
+        sorted_token_ids,
+        sorted_topk_ids,
+        topk_weights,
+        accumulator,
+        out,
+        barrier_counters,
+        routed_scaling_factor,
+    )
+
+
 @register_custom_op(mutates_args=["C"])
 def grouped_gemm_nt_bf16i4bf16_nopad(
     A: torch.Tensor,
@@ -444,6 +496,77 @@ def grouped_gemm_nt_f4f4bf16_fused(
     )
 
     return m_rows, inv_perm, expert_ids
+
+
+def grouped_gemm_nt_f4f4bf16_fused_with_topk_fake(
+    A: torch.Tensor,
+    As: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    C: torch.Tensor,
+    topk_ids: torch.Tensor,
+    configs: Optional[List[int]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    num_groups = B.shape[0]
+    block_m = deep_gemm_wrapper.moe_align_fp4_block_m(A, B, topk_ids, configs)
+    max_num_m_blocks = (
+        num_groups - 1 + (topk_ids.numel() + block_m - num_groups) // block_m
+    )
+    device = topk_ids.device
+    return (
+        torch.empty(num_groups, dtype=torch.int32, device=device),
+        torch.empty(num_groups, dtype=torch.int32, device=device),
+        torch.empty((max_num_m_blocks, block_m), dtype=torch.int32, device=device),
+        torch.empty((max_num_m_blocks, block_m), dtype=torch.int32, device=device),
+        torch.empty(2, dtype=torch.int32, device=device),
+    )
+
+
+@register_custom_op(
+    mutates_args=["C"], fake_impl=grouped_gemm_nt_f4f4bf16_fused_with_topk_fake
+)
+def grouped_gemm_nt_f4f4bf16_fused_with_topk(
+    A: torch.Tensor,
+    As: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    C: torch.Tensor,
+    topk_ids: torch.Tensor,
+    configs: Optional[List[int]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    (
+        configs_list,
+        m_rows,
+        expert_ids_and_cumsum,
+        sorted_token_ids,
+        aligned_num_m_blocks,
+        _,
+        _,
+        sorted_topk_ids,
+        barrier_counters,
+        padded_expert_offsets,
+    ) = deep_gemm_wrapper.moe_align_block_size_with_topk(
+        A, B, topk_ids, perchannel_quant=False, configs=configs
+    )
+
+    deep_gemm_wrapper.grouped_gemm_nt_f4f4bf16_fused(
+        (A, As),
+        (B, Bs),
+        C,
+        m_rows,
+        expert_ids_and_cumsum,
+        sorted_token_ids,
+        aligned_num_m_blocks,
+        configs_list,
+    )
+
+    return (
+        m_rows,
+        padded_expert_offsets,
+        sorted_token_ids,
+        sorted_topk_ids,
+        barrier_counters,
+    )
 
 
 def grouped_gemm_nt_f8f4bf16_fused_fake(
@@ -742,6 +865,12 @@ def deep_moe_impl_fused(
 
     # Hybrid fused path: requires DeepGemm commit 53ea8ff (refactor fused MoE API)
     use_fused_path = envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.get()
+    use_fc2_combine = (
+        use_fused_path
+        and use_mxfp4
+        and envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FC2_COMBINE_FUSED.get()
+        and (b2 is None or b2.numel() == 0)
+    )
 
     # Only the FP8 block-wise path emits column-major activation scales.
     act_scale_col_major = False
@@ -828,6 +957,21 @@ def deep_moe_impl_fused(
                 topk_ids,
                 per_channel_quant,
             )
+        elif use_fc2_combine:
+            (
+                m_rows,
+                padded_expert_offsets,
+                sorted_token_ids,
+                sorted_topk_ids,
+                barrier_counters,
+            ) = grouped_gemm_nt_f4f4bf16_fused_with_topk(
+                hidden_states,
+                hidden_states_scale,
+                w1,
+                w1_scale,
+                out1,
+                topk_ids,
+            )
         elif use_mxfp4:
             m_rows, inv_perm, expert_ids = grouped_gemm_nt_f4f4bf16_fused(
                 hidden_states,
@@ -851,7 +995,8 @@ def deep_moe_impl_fused(
             )
 
         num_recv_tokens_per_expert = m_rows
-        inv_perm = inv_perm.view(num_tokens, top_k)
+        if not use_fc2_combine:
+            inv_perm = inv_perm.view(num_tokens, top_k)
 
     else:
         # ── nopad path: deepgemm_moe_permute + GEMM1 nopad ──
@@ -1023,6 +1168,51 @@ def deep_moe_impl_fused(
         else:
             a = out2
             a_scale = None
+
+    if use_fc2_combine:
+        del out1
+        accumulator = torch.empty_like(out_hidden_states, dtype=torch.float32)
+        submit_shared_rs = (
+            pre_quant_input.submit_shared_rs if pre_quant_input is not None else None
+        )
+        if submit_shared_rs is None:
+            grouped_gemm_nt_f4f4bf16_fc2_combine(
+                a,
+                a_scale,
+                w2,
+                w2_scale,
+                m_rows,
+                padded_expert_offsets,
+                sorted_token_ids,
+                sorted_topk_ids,
+                topk_weights,
+                accumulator,
+                out_hidden_states,
+                barrier_counters,
+                routed_scaling_factor,
+            )
+        else:
+            layout_ready_event = torch.cuda.Event()
+            deep_gemm_wrapper.grouped_gemm_nt_f4f4bf16_fc2_combine(
+                (a, a_scale),
+                (w2, w2_scale),
+                m_rows,
+                padded_expert_offsets,
+                sorted_token_ids,
+                sorted_topk_ids,
+                topk_weights,
+                accumulator,
+                out_hidden_states,
+                barrier_counters,
+                routed_scaling_factor,
+                layout_ready_event=layout_ready_event,
+            )
+            submit_shared_rs(layout_ready_event)
+        if nvtx_pushed:
+            th_nvtx_range_pop()
+        if _nvtx_moe_pushed:
+            th_nvtx_range_pop()
+        return
 
     if use_w4a16:
         del out1

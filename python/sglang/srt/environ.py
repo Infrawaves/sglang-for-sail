@@ -2274,6 +2274,9 @@ class Envs:
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBool(False)
     SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED = EnvBool(False)
+    SGLANG_SAIL_DEEPGEMM_MOE_TP_FC2_COMBINE_FUSED = EnvBool(False)
+    # Need Reserve some SM to prevent grid_sync hang in the cooperative kernel
+    SGLANG_SAIL_DEEPGEMM_MOE_TP_FC2_COMBINE_RESERVED_SMS = EnvInt(2)
     SGLANG_SAIL_NORMAL_DISPATCH_TIMEOUT = EnvInt(1000)
     SGLANG_SAIL_BF16_INDEXER = EnvBool(False)
     SGLANG_OPT_USE_FP4_INDEXER_CACHE = EnvBool(True)
