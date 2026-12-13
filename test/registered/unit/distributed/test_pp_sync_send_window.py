@@ -1,8 +1,19 @@
 """Unit tests for srt/distributed/pp_sync_window."""
 
+import os
+import tempfile
 import unittest
+from datetime import timedelta
+from unittest.mock import patch
 
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+from sglang.srt.disaggregation.utils import pp_sync_polls
+from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
+from sglang.srt.utils.common import point_to_point_pyobj
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -59,6 +70,96 @@ class TestPPSyncSendWindow(CustomTestCase):
         self.assertFalse(first[0].waited)
         _round(window, sends=1)
         self.assertTrue(first[0].waited)
+
+
+def _isend_opening_a_record_function(*args, **kwargs):
+    # Recorded by a running profiler only while this thread's RecordFunctions are on.
+    with torch.profiler.record_function("isend"):
+        return _FakeWork()
+
+
+class TestHostSendsOutsideProfiler(CustomTestCase):
+    def test_async_host_sends_open_no_record_function(self):
+        """An asynchronous PP host send may be waited on after profiling ends."""
+        group = object.__new__(GroupCoordinator)
+        group.__dict__.update(
+            rank=0,
+            rank_in_group=0,
+            ranks=[0, 1],
+            world_size=2,
+            cpu_group=None,
+            device_group=None,
+        )
+        with (
+            patch.object(dist, "isend", side_effect=_isend_opening_a_record_function),
+            torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CPU]
+            ) as profiler,
+        ):
+            # send_object (the metadata), a CPU tensor of send_tensor_dict, and
+            # point_to_point_pyobj.
+            works = group.send_tensor_dict(
+                {"seq_lens": torch.zeros(2), "seq": 1}, dst=1, async_send=True
+            )
+            works += point_to_point_pyobj([1, 2], 0, None, 0, 1, async_send=True)
+            # The control: a plain isend under the same profiler is recorded.
+            dist.isend(torch.zeros(1), 1)
+        self.assertEqual([e.name for e in profiler.events()].count("isend"), 1)
+        self.assertEqual(len(works), 5)
+
+
+def _poll_relay_worker(rank, store_path):
+    """Rank 0 profiles the PD poll relay and stops the profiler with 63 rounds of
+    sends un-waited; the relay then keeps going on both ranks."""
+    store = dist.FileStore(store_path, 2)
+    dist.init_process_group(
+        "gloo", store=store, rank=rank, world_size=2, timeout=timedelta(seconds=60)
+    )
+    group = object.__new__(GroupCoordinator)
+    group.__dict__.update(
+        rank=rank,
+        rank_in_group=rank,
+        ranks=[0, 1],
+        world_size=2,
+        cpu_group=dist.group.WORLD,
+        device_group=dist.group.WORLD,
+    )
+    window = PPSyncSendWindow(rounds=64)
+    if rank == 0:
+        profiler = torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        )
+        profiler.start()
+    for i in range(160):
+        polls = [i % 5] * 16 if rank == 0 else None
+        assert pp_sync_polls(polls, group, rank, 2, window) == [i % 5] * 16
+        if i == 80 and rank == 0:
+            # The control: a plain gloo send under the profiler is recorded.
+            dist.isend(torch.zeros(1), 1, tag=1).wait()
+            profiler.stop()
+            # 81 rounds of relay sends ran under the profiler, 63 un-waited.
+            sends = [e.name for e in profiler.events()].count("gloo:send")
+            assert sends == 1, sends
+        elif i == 80:
+            dist.recv(torch.zeros(1), 0, tag=1)
+    for _ in range(64):
+        window.begin_round()
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+class TestHostSendsOutsideProfilerOnGloo(CustomTestCase):
+    def test_poll_relay_sends_open_no_record_function(self):
+        """The poll relay keeps pp_size + depth rounds of gloo sends un-waited. None
+        of them may open a RecordFunction under the profiler, or its end lands after
+        the stop; a plain gloo send under the same profiler is recorded."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mp.spawn(
+                _poll_relay_worker,
+                args=(os.path.join(tmp, "store"),),
+                nprocs=2,
+                join=True,
+            )
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from unittest.mock import Mock, call
 import torch
 
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.observability.scheduler_stage_metrics import SchedulerStageMetricsRecorder
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -28,6 +29,7 @@ class FakeEvent:
 
 def _make_scheduler(**attrs):
     scheduler = object.__new__(SchedulerPPMixin)
+    scheduler.scheduler_stage_metrics = SchedulerStageMetricsRecorder(enabled=False)
     scheduler.__dict__.update(attrs)
     return scheduler
 
