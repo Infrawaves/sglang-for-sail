@@ -1505,8 +1505,10 @@ def _ppu_fa3_flashmla_qv_fallback(view: Any) -> dict:
 
 @register_post_process
 def _ppu_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
-    # DSA FlashMLA can keep FP8 on PPU SM89+ with flashmla_kv in both phases.
-    # Dense FlashMLA retains its compute-dtype KV fallback.
+    # DSA FlashMLA can keep FP8 on PPU SM89+ with flashmla_kv in both phases,
+    # or with the Kimi-K3.1 flashmla_sparse_quantized prefill, which reads the
+    # packed FP8 KV directly. Dense FlashMLA retains its compute-dtype KV
+    # fallback.
     from sglang.srt.utils.common import is_sail
 
     if not (is_sail() and view.kv_cache_dtype == "fp8_e4m3"):
@@ -1522,7 +1524,9 @@ def _ppu_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
             return {}
         if (
             get_platform().device_sm >= 89
-            and view.dsa_prefill_backend == view.dsa_decode_backend == "flashmla_kv"
+            and view.dsa_decode_backend == "flashmla_kv"
+            and view.dsa_prefill_backend
+            in ("flashmla_kv", "flashmla_sparse_quantized")
         ):
             return {}
 
