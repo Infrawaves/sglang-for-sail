@@ -4356,7 +4356,8 @@ class TestKimiK31DsaBackends(CustomTestCase):
             )
 
     def test_ppu_dsa_flashmla_kv_cache_dtype(self):
-        """ZW890P keeps FP8 only when both DSA phases use the KV backend."""
+        """ZW890P keeps FP8 only with flashmla_kv decode and a prefill that
+        reads packed FP8 KV (flashmla_kv or flashmla_sparse_quantized)."""
         from sglang.srt.arg_groups.overrides import (
             ResolvedView,
             _ppu_flashmla_fp8_kv_cache_fallback,
@@ -4382,6 +4383,7 @@ class TestKimiK31DsaBackends(CustomTestCase):
         for sm in (80, 89):
             for prefill, decode, sm89_result in (
                 ("flashmla_kv", "flashmla_kv", {}),
+                ("flashmla_sparse_quantized", "flashmla_kv", {}),
                 ("flashmla_sparse", "flashmla_sparse", fallback),
                 ("flashmla_sparse", "flashmla_kv", fallback),
                 ("flashmla_kv", "flashmla_sparse", fallback),
