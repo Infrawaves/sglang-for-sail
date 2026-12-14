@@ -699,9 +699,9 @@ class KimiK3MoE(nn.Module):
             and not self._shared_experts_tp1
             and envs.SGLANG_K3_SHARED_EXPERTS_CE_AG.get()
         )
-        if self._shared_ce_ag and not get_exec().comm.enable_symm_mem:
+        if self._shared_ce_ag and os.environ.get("NCCL_CUMEM_ENABLE") == "0":
             raise ValueError(
-                "SGLANG_K3_SHARED_EXPERTS_CE_AG requires --enable-symm-mem"
+                "SGLANG_K3_SHARED_EXPERTS_CE_AG requires NCCL_CUMEM_ENABLE=1"
             )
         self._shared_rs_after_fc2_launch = (
             envs.SGLANG_ENABLE_K3_SHARED_RS_AFTER_FC2_LAUNCH.get()
@@ -1754,11 +1754,9 @@ class KimiK3MoE(nn.Module):
         )
         if self._front_is_ep_pair:
             router_logits, routed_input = torch.split(fused, self._front_sizes, dim=-1)
-            # Ordinary/decode callers keep the original merged front's rounding.
+            # bf16 gate_up, matching the token-shard path's shared_experts call.
             gate_up = _k3_bf16_gemm(
-                hidden_states,
-                self.shared_experts.gate_up_proj.weight,
-                out_dtype=fused.dtype,
+                hidden_states, self.shared_experts.gate_up_proj.weight
             )
         else:
             gate_up, router_logits, routed_input = torch.split(
@@ -1942,7 +1940,6 @@ class KimiK3MoE(nn.Module):
             return self._forward_token_shard(
                 hidden_states,
                 shard,
-                shared_front_fp32=True,
                 valid_token_count=valid_token_count,
             )
         return self._forward_cp_shard_rows(shard.all_gather(hidden_states))
@@ -1961,7 +1958,6 @@ class KimiK3MoE(nn.Module):
         shard,
         prefix_sum=None,
         *,
-        shared_front_fp32=False,
         valid_token_count: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Alternate CPU submissions; leave shared and routed RS independent."""
@@ -2047,18 +2043,7 @@ class KimiK3MoE(nn.Module):
         # Queue main's AG before issuing any shared GEMM on the CPU.
         if shared_input is not None:
             with torch.cuda.stream(self.alt_stream):
-                if shared_front_fp32 and self._front_w is not None:
-                    # The old CP merged front fed FP32 gate/up values into SiTU.
-                    # Keep that rounding point when separating the shared GEMM.
-                    gate_up = _k3_bf16_gemm(
-                        shared_input,
-                        self.shared_experts.gate_up_proj.weight,
-                        out_dtype=torch.float32,
-                    )
-                    shared_partial = shared_input.new_empty(shared_input.shape)
-                    self._forward_shared(gate_up, shared_partial)
-                else:
-                    shared_partial = self.shared_experts(shared_input)
+                shared_partial = self.shared_experts(shared_input)
 
         def submit_shared_rs(
             layout_ready_event: Optional[torch.cuda.Event] = None,

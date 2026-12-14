@@ -685,6 +685,18 @@ class NCCLLibrary:
     def ncclCommWindowDeregister(self, comm: ncclComm_t, window: ncclWindow_t) -> None:
         self.NCCL_CHECK(self._funcs["ncclCommWindowDeregister"](comm, window))
 
+    def ncclMemAlloc(self, size: int) -> int:
+        alloc = getattr(self.lib, "ncclMemAlloc", None)
+        if alloc is None:
+            raise RuntimeError("The communication library does not export ncclMemAlloc")
+        alloc.restype = ncclResult_t
+        alloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+        ptr = ctypes.c_void_p()
+        self.NCCL_CHECK(alloc(ctypes.byref(ptr), size))
+        if ptr.value is None:
+            raise RuntimeError("ncclMemAlloc returned a null pointer")
+        return ptr.value
+
     def ncclGroupStart(self) -> None:
         self.NCCL_CHECK(self._funcs["ncclGroupStart"]())
 
