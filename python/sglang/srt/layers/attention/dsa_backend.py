@@ -3928,6 +3928,25 @@ class DeepseekSparseAttnBackend(
                 q_input, indices, topk_length
             )
 
+        # Interleave CP breakable graphs pass only this rank's logical query
+        # rows, while the scheduler metadata covers its physical rows (padded
+        # with zero-length rows, see pad_dsa_cache_seqlens). Feed the kernel the
+        # physical rows as the eager path does: zero queries with no keys.
+        # (Not with per-item topk_length: the PPU KPool tail path sizes it to q.)
+        live_rows = q_input.shape[0]
+        pad_rows = (
+            0
+            if dcp_partial or topk_length is not None
+            else cache_seqlens.shape[0] - live_rows
+        )
+        if pad_rows > 0:
+            q_input = torch.cat(
+                [q_input, q_input.new_zeros(pad_rows, *q_input.shape[1:])]
+            )
+            indices = torch.cat(
+                [indices, indices.new_full((pad_rows, *indices.shape[1:]), -1)]
+            )
+
         o, lse = flash_mla_with_kvcache(
             q=q_input,
             k_cache=kv_cache,
@@ -3945,6 +3964,8 @@ class DeepseekSparseAttnBackend(
             is_fp8_kvcache=self._flashmla_decode_compute_fp8,
             kv_format=self.flashmla_kv_format,
         )
+        if pad_rows > 0:
+            o = o[:live_rows]
 
         if target_q_heads != num_q_heads:
             o = o[:, :, :num_q_heads, :]

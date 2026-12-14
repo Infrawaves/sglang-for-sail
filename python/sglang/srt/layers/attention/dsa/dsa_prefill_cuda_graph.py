@@ -5,6 +5,8 @@ from typing import Optional
 import torch
 
 from sglang.srt.compilation.compilation_config import register_split_op
+from sglang.srt.layers.cp.interleave import is_interleave_extend
+from sglang.srt.layers.cp.utils import cp_live_store_rows
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -46,7 +48,7 @@ def pcg_dsa_indexer_prefill_split(
     x_s: Optional[torch.Tensor] = None,
     x_bf16: Optional[torch.Tensor] = None,
 ) -> None:
-    # Default in-graph indexer path for non-CP prefill: runs the whole indexer
+    # In-graph prefill indexer (also interleave CP under BCG): runs the indexer
     # (q/k proj, head gate, k-cache store, topk) as one eager split op. PCG calls
     # this as a split op; BCG uses the explicit eager wrapper below.
     #
@@ -74,13 +76,16 @@ def pcg_dsa_indexer_prefill_split(
     metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
 
     extend_num_tokens = forward_batch.extend_num_tokens
+    in_cp = forward_batch.attn_cp_metadata is not None
     # Empty buffer encodes return_indices=False for graph dispatch.
     return_indices = topk_result.numel() != 0
     k_only = not return_indices or (
         indexer._should_skip_logits_computation(forward_batch)
         and not indexer.dsa_enable_prefill_cp
     )
-    if k_only:
+    # The K-only path stores the local K without the CP all-gather, so a
+    # top-k-reuse layer under CP takes the gathered store below instead.
+    if k_only and not in_cp:
         indexer._forward_cuda_k_only(
             x,
             positions,
@@ -118,7 +123,7 @@ def pcg_dsa_indexer_prefill_split(
     # Fused path stores K (no-Hadamard) and computes q_fp8 + head gate in the
     # fused kernels, sliced to the unpadded count. Single stream: the split op is
     # captured, so the dual-stream overlap is disabled.
-    if indexer.use_dsa_indexer_fusion:
+    if indexer.use_dsa_indexer_fusion and not in_cp:
         q_fp8, weights = indexer._fused_q_prepare_and_store(
             x,
             q_lora,
@@ -189,17 +194,28 @@ def pcg_dsa_indexer_prefill_split(
     # Store K cache + ragged top-k, sliced to the unpadded count and writing into
     # the static padded topk_result buffer (the graph contract). Mirrors the eager
     # path's store + _get_topk_ragged.
+    # Under CP the key comes back gathered in global order, so it is sliced
+    # like the non-CP path. BCG replay hands over the bucket-sized static
+    # out_cache_loc and a gathered key whose padding sits at the tail; only
+    # the live rows are stored.
+    n_store = extend_num_tokens
+    if in_cp:
+        n_store = cp_live_store_rows(forward_batch, key.shape[0], "indexer K")
     indexer._store_index_k_cache(
         forward_batch=forward_batch,
         layer_id=layer_id,
-        key=key[:extend_num_tokens],
+        key=key[:n_store],
         act_quant=act_quant,
-        out_cache_loc=forward_batch.out_cache_loc[:extend_num_tokens],
+        out_cache_loc=forward_batch.out_cache_loc[:n_store],
     )
-    if isinstance(q_fp8, tuple):
-        q_fp8 = tuple(part[:extend_num_tokens] for part in q_fp8)
-    else:
-        q_fp8 = q_fp8[:extend_num_tokens]
+    if not return_indices:
+        return
+    # CP: every local row (the bucket-sized shard); the tail is reset below.
+    if not in_cp:
+        if isinstance(q_fp8, tuple):
+            q_fp8 = tuple(part[:extend_num_tokens] for part in q_fp8)
+        else:
+            q_fp8 = q_fp8[:extend_num_tokens]
     indexer._get_topk_ragged(
         False,
         forward_batch,
@@ -209,6 +225,21 @@ def pcg_dsa_indexer_prefill_split(
         metadata,
         topk_result,
     )
+    if is_interleave_extend(forward_batch):
+        # Interleave BCG replays a bucket-sized local shard: the top-k rows
+        # past this rank's logical tokens stay -1.
+        from sglang.srt.layers.cp.bcg.interleave_bcg import cp_interleave_indexer_rows
+
+        _, logical_tokens = cp_interleave_indexer_rows(forward_batch)
+        topk_result[logical_tokens:].fill_(-1)
 
 
-bcg_dsa_indexer_prefill_split = eager_on_graph(True)(pcg_dsa_indexer_prefill_split)
+def _dsa_indexer_prefill_capture_stub(
+    layer_id, x, q_lora, positions, topk_result, **kwargs
+):
+    topk_result.fill_(-1)
+
+
+bcg_dsa_indexer_prefill_split = eager_on_graph(
+    True, capture_stub=_dsa_indexer_prefill_capture_stub
+)(pcg_dsa_indexer_prefill_split)
