@@ -699,9 +699,9 @@ class KimiK3MoE(nn.Module):
             and not self._shared_experts_tp1
             and envs.SGLANG_K3_SHARED_EXPERTS_CE_AG.get()
         )
-        if self._shared_ce_ag and not get_exec().comm.enable_symm_mem:
+        if self._shared_ce_ag and os.environ.get("NCCL_CUMEM_ENABLE") == "0":
             raise ValueError(
-                "SGLANG_K3_SHARED_EXPERTS_CE_AG requires --enable-symm-mem"
+                "SGLANG_K3_SHARED_EXPERTS_CE_AG requires NCCL_CUMEM_ENABLE=1"
             )
         self._shared_rs_after_fc2_launch = (
             envs.SGLANG_ENABLE_K3_SHARED_RS_AFTER_FC2_LAUNCH.get()
