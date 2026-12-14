@@ -68,6 +68,7 @@ try:
 except ImportError:
     initialize_mamba_selective_state_update_backend = None
 from sglang.srt.beam_search.coordinator import BeamCoordinator
+from sglang.srt.cache_accounting.multimodal import freeze_cache_input_metadata
 from sglang.srt.configs.model_config import (
     ModelConfig,
     ModelImpl,
@@ -91,7 +92,6 @@ from sglang.srt.disaggregation.kv_events import uses_dynamo_format
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     SchedulerDisaggregationPrefillMixin,
-    maybe_release_metadata_buffer,
 )
 from sglang.srt.disaggregation.utils import (
     DisaggregationMode,
@@ -302,6 +302,9 @@ from sglang.srt.mem_cache.common import (
     release_kv_cache,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
+from sglang.srt.mem_cache.unified_cache.storage_attachment import (
+    validate_runtime_storage_update,
+)
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
@@ -1441,6 +1444,7 @@ class Scheduler(
             self.enable_hierarchical_cache,
             self.enable_priority_scheduling,
             self.schedule_low_priority_values_first,
+            enable_hrrn_prefill_chunk_limit=get_schedule().enable_hrrn_prefill_chunk_limit,
         )
         self.prefill_delayer: Optional[PrefillDelayer] = None
         self.prefill_bs_tracker = RecentPrefillBatchSizeTracker(
@@ -3253,6 +3257,13 @@ class Scheduler(
             self._add_request_to_queue(req)
             return
 
+        if recv_req.return_cache_input:
+            # Freeze only after media expansion and any input truncation. This
+            # contains no identity, TTL, feature tensors, or Redis operations.
+            req.cache_input_metadata = freeze_cache_input_metadata(
+                req.origin_input_ids, req.multimodal_inputs
+            )
+
         if not recv_req.return_logprob and recv_req.logprob_start_len != -1:
             # When return_logprob is False, logprob_start_len should be ignored
             recv_req.logprob_start_len = -1
@@ -3804,22 +3815,25 @@ class Scheduler(
             self.abort_request(AbortReq(rid=req.rid))
             return
 
+        self._release_chunked_abort(req)
+        # Clear in every mode: a PREFILL abort hands the request to the inflight
+        # queue, and a stale chunked_req would launch its next chunk.
+        self.chunked_req = None
+        self._pending_chunked_abort_req = None
+
+    def _release_chunked_abort(self, req: Req) -> None:
         reason = req.discard_output_reason or FINISH_ABORT("Aborted")
         prepare_abort(req, reason.message, reason.status_code)
         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
         req.to_finish = None
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
-            self.clear_pending_chunk_send(req)
-            req.disagg_kv_sender.abort()
-            maybe_release_metadata_buffer(
-                req, self.req_to_metadata_buffer_idx_allocator
-            )
-            req.pending_bootstrap = False
+            # Source buffers stay owned until every reader has drained; the
+            # inflight queue sends the final abort response.
+            self.queue_aborted_prefill_transfer(req)
+            return
         self._release_aborted_request(req)
         release_kv_cache(req, self.tree_cache, checkpoint=False)
 
-        self.chunked_req = None
-        self._pending_chunked_abort_req = None
         # A client abort leaves the message to the tokenizer.
         finished_reason = req.discard_output_reason and reason.to_json()
         self.send_abort_output(
@@ -4173,13 +4187,23 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
         )
 
+        chunk_limit_budget = adder.rem_chunk_tokens or 0
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
             adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
                 self.chunked_req,
                 self.waiting_queue,
-                adder.rem_chunk_tokens or 0,
+                chunk_limit_budget,
                 self.page_size,
+                max_reqs=adder.reservable_new_reqs(
+                    # The row gate below counts the continuation's held row
+                    # (num_held_rows); count it here too.
+                    self.get_num_allocatable_reqs(
+                        len(running_batch.reqs),
+                        running_batch=running_batch,
+                        num_held_rows=int(self.chunked_req.kv.holds_kv),
+                    )
+                ),
             )
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
 
@@ -4301,6 +4325,12 @@ class Scheduler(
 
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
+
+        self.policy.record_chunk_limit_outcome(
+            limit=adder.chunked_req_limit,
+            budget=chunk_limit_budget,
+            leftover_tokens=adder.rem_chunk_tokens or 0,
+        )
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -5358,6 +5388,18 @@ class Scheduler(
             # its request row; a flush would free it.
             idle &= not any(r.kv.holds_kv for r in self.waiting_queue)
 
+        # A terminal request can still own buffers used by a remote transfer.
+        # In particular, administrative flush/offload must not mistake those
+        # quarantined pages for an idle, reclaimable cache.
+        if (
+            not for_health_check
+            and self.disaggregation_mode == DisaggregationMode.DECODE
+            and self.disagg_decode_transfer_queue is not None
+        ):
+            idle &= (
+                not self.disagg_decode_transfer_queue.has_pending_deferred_releases()
+            )
+
         if (
             for_health_check
             and not self._engine_paused
@@ -5420,6 +5462,11 @@ class Scheduler(
                 success=False, message="Hierarchical cache is not enabled."
             )
 
+        try:
+            validate_runtime_storage_update()
+        except ValueError as e:
+            return AttachHiCacheStorageReqOutput(success=False, message=str(e))
+
         if not self.is_fully_idle():
             return AttachHiCacheStorageReqOutput(
                 success=False,
@@ -5475,6 +5522,11 @@ class Scheduler(
             return DetachHiCacheStorageReqOutput(
                 success=False, message="Hierarchical cache is not enabled."
             )
+
+        try:
+            validate_runtime_storage_update()
+        except ValueError as e:
+            return DetachHiCacheStorageReqOutput(success=False, message=str(e))
 
         if not self.is_fully_idle():
             return DetachHiCacheStorageReqOutput(
@@ -5694,6 +5746,21 @@ class Scheduler(
             # This only works for requests that have not started anything.
             # We still need to send something back to TokenizerManager to clean up the state.
             req = self.waiting_queue.pop(i)
+            if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                # A yielded/chunked request may already have sent KV. Retain
+                # KV, recurrent state and metadata until every source read ends.
+                prepare_abort(
+                    req,
+                    recv_req.abort_message or "Aborted by AbortReq.",
+                    status_code=(
+                        HTTPStatus.SERVICE_UNAVAILABLE
+                        if recv_req.abort_message
+                        else None
+                    ),
+                )
+                self.beam_coordinator.retire_group(req)
+                self.queue_aborted_prefill_transfer(req)
+                continue
             self._release_aborted_request(req)
             self.beam_coordinator.retire_group(req)
             # Without the initiator's reason the tokenizer falls back to a
@@ -5710,9 +5777,7 @@ class Scheduler(
                 if req.finished_reason is None:
                     req.finished_reason = FINISH_ABORT()
                 release_kv_cache(req, self.tree_cache, checkpoint=True)
-            if self.disaggregation_mode == DisaggregationMode.PREFILL:
-                self.release_aborted_prefill_waiting_req(req)
-
+            # PREFILL returned above through queue_aborted_prefill_transfer.
             # For mamba radix cache
             if req.kv.holds_mamba and self.disaggregation_mode not in (
                 DisaggregationMode.PREFILL,
@@ -5773,7 +5838,6 @@ class Scheduler(
                     if decode_req.host_staged:
                         # Keep the host destination alive until prefill stops writing.
                         prepare_abort(decode_req.req, "Aborted by AbortReq.")
-                        continue
                     # The receiver arms drain-ack accounting before sending the
                     # ABORT (see CommonKVReceiver._send_abort_notification), so
                     # an ack racing back is never dropped.

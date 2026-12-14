@@ -201,10 +201,12 @@ class ExitPolicy:
         *,
         already_reduced: bool = False,
         update_context=None,
+        steps=None,
     ):
         """Complete the output of the operation-scheduled producer path, which
         never defers: the sum it owes, then its move and write-back."""
-        steps = self.plan.path_for(forward_batch)
+        if steps is None:
+            steps = self.plan.path_for(forward_batch)
         update = bind_update(steps.output.update, forward_batch, update_context)
         if already_reduced and steps.output_move_completes_sum:
             raise ValueError("already-reduced output cannot use a reduce-scatter move")

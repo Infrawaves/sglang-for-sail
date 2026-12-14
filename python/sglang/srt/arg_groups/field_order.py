@@ -554,5 +554,16 @@ POSITIONAL_FIELD_ORDER = (
     "enable_return_aux_hidden_states",
     "aux_hidden_state_capture",
     "return_aux_hidden_state_layer_ids",
+    "enable_hrrn_prefill_chunk_limit",
+    "enable_hicache_diagnostic_metrics",
+    "enable_mla_hicache_per_node",
+    "dcp_kv_layout",
+    "max_parallel_samples",
+    "max_batch_outputs",
+    "enable_cache_accounting",
+    "cache_redis_url",
+    "cache_namespace",
+    "cache_timeout",
+    "cache_redis_cluster",
 )
 # fmt: on

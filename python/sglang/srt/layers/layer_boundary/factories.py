@@ -143,6 +143,7 @@ def _resolve_ffn(
     output_complete=False,
     terminal_accepts_update=False,
     output_on_cp_shards=False,
+    gathers_cp_input=False,
 ):
     parallel = get_parallel()
     if dense_tp_size not in (None, 1, parallel.attn_tp_size, parallel.tp_size):
@@ -277,7 +278,18 @@ def _resolve_ffn(
     )
     returned = local if on_rank_rows and not terminal else attention
     return (
-        StageContract(InputContract(rows, read=read), produced),
+        StageContract(
+            InputContract(
+                rows,
+                gathered_by_compute=(
+                    frozenset({TokenAxis.ATTN_CP})
+                    if gathers_cp_input and on_residual_cp_shards
+                    else frozenset()
+                ),
+                read=read,
+            ),
+            produced,
+        ),
         local if on_rank_rows else attention,
         returned,
     )
@@ -331,6 +343,7 @@ class StageDeclaration:
             choice). The output then lands on the residual's rows with no
             take-back. Requires a complete sparse output; every other path
             keeps the gathered-rows output.
+        gathers_cp_input: Whether FFN compute owns the CP input gather.
         attn_tp_gather: Optional implementation of the gather over attention
             TP that brings rows into this stage: at its own entry, or at its
             producer's exit, which runs its consumer's gather. Given this rank's
@@ -341,6 +354,8 @@ class StageDeclaration:
             function, without the declaring layer, so it may use only the
             communication state of the rank it runs on, not that layer's
             weights or buffers.
+        sequence_parallel: Bind a sequence-parallel path whose compute owns
+            input gathering and output reduction onto local token rows.
         previous: The stage whose output this stage consumes, as the stack
             records it: only the facts binding reads of it (see facts_of),
             on this rank or another.
@@ -365,9 +380,11 @@ class StageDeclaration:
     writes_at_handoff: bool = False
     output_complete: bool = False
     output_on_cp_shards: bool = False
+    gathers_cp_input: bool = False
     attn_tp_gather: Optional[Callable] = None
     sum_impl: Optional[SumImplementation] = None
     row_transport: Optional[RowTransport] = None
+    sequence_parallel: bool = False
     # Only declarations participate in construction, never executable stages.
     previous: Optional[StageDeclaration] = None
     prepared_from: Optional[StageDeclaration] = None
@@ -380,6 +397,8 @@ class StageDeclaration:
                 raise TypeError("stage sources must be declarations")
         _check_update(self.update)
         _check_read(self.read)
+        if self.gathers_cp_input and not self.output_on_cp_shards:
+            raise ValueError("compute CP gather requires output_on_cp_shards")
         if self.output_on_cp_shards and not (
             self.kind is StageKind.FFN
             and self.sparse
@@ -475,6 +494,7 @@ def declare_attn(
     in_token_order=False,
     sum_impl=None,
     row_transport=None,
+    sequence_parallel=False,
 ):
     """Declare attention or a mixer; construct its executable boundary later.
 
@@ -496,7 +516,8 @@ def declare_attn(
             stage's input completes the sum and takes this rank's shard back.
             Requires ALWAYS_PARTIAL.
         sum_impl: Model-specific implementation of the declared output sum.
-
+        sequence_parallel: Also bind the shared SP layout for explicit
+            compute-owned gathers and reduce-scatters.
 
     Returns:
         A StageDeclaration with no norm, tensors or execution plan.
@@ -519,6 +540,7 @@ def declare_attn(
         in_token_order=in_token_order,
         sum_impl=sum_impl,
         row_transport=row_transport,
+        sequence_parallel=sequence_parallel,
     )
 
 
@@ -535,6 +557,7 @@ def declare_ffn(
     sum_impl=None,
     row_transport=None,
     output_on_cp_shards=False,
+    gathers_cp_input=False,
 ):
     """Declare a dense or MoE FFN independently of its compute module.
 
@@ -556,6 +579,7 @@ def declare_ffn(
 
         output_on_cp_shards: Whether the compute returns only this rank's CP
             rows of a CP extend's gathered input (see StageDeclaration).
+        gathers_cp_input: Whether the compute gathers its own CP input.
 
     Returns:
         A StageDeclaration with no norm, tensors or execution plan.
@@ -572,6 +596,7 @@ def declare_ffn(
         sum_impl=sum_impl,
         row_transport=row_transport,
         output_on_cp_shards=output_on_cp_shards,
+        gathers_cp_input=gathers_cp_input,
     )
 
 
@@ -712,6 +737,7 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
             output_on_cp_shards=stage.output_on_cp_shards,
             terminal_accepts_update=stage.terminal
             and takes_pending_update(final_read, stage.update),
+            gathers_cp_input=stage.gathers_cp_input,
         )
         declaration = msgspec.structs.replace(
             declaration,
@@ -720,6 +746,10 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
                 sum_impl=_custom_sum(stage, variant, declaration.output.group),
             ),
         )
+        if variant is BatchVariant.SEQUENCE_PARALLEL:
+            # SP compute returns complete local rows, including at PP/final
+            # boundaries; the model gathers only after its terminal read.
+            return _Flow(declaration, arrival, residual, returned)
         exit_rows = resolve_exit_rows(stage.exit_rows)
         if exit_rows is ExitRows.ATTENTION or (
             following is not None and following.read.reads_after_attn_tp_gather
@@ -742,12 +772,16 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
     compute_rows = attention
     if stage.tp_group is SumGroup.TP:
         parallel = get_parallel()
-        if parallel.attn_dp_size != 1 or sp or scattered:
+        if (
+            parallel.attn_dp_size != 1
+            or scattered
+            or (sp and parallel.attn_tp_size != parallel.tp_size)
+        ):
             raise NotImplementedError(
                 "full-TP attention requires unscattered input without attention DP"
             )
         compute_rows = full
-        owes = parallel.tp_size > 1
+        owes = not sp and parallel.tp_size > 1
         # Canonicalize equal groups to the CP transport's reduction contract.
         # initialize_model_parallel aliases ATTN_CP to TP at this topology.
         group = (
@@ -905,6 +939,11 @@ def _connect_line(
         for variant in _active_variants()
         if variant is not BatchVariant.UNPADDED or needs_unpadded
     )
+    if (
+        any(stage.sequence_parallel for stage in line)
+        and BatchVariant.SEQUENCE_PARALLEL not in variants
+    ):
+        variants += (BatchVariant.SEQUENCE_PARALLEL,)
 
     def resolve(position, stage, arrivals, following=None):
         try:

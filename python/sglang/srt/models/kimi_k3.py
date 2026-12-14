@@ -11,6 +11,7 @@ import os
 import re
 from array import array
 from collections.abc import Iterable
+from contextlib import nullcontext
 from functools import cached_property
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, List, Optional, Tuple
@@ -28,6 +29,7 @@ from sglang.srt.distributed import (
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.distributed.parallel_state import PP_SHARDED_KEYS
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import zero_copy_context
@@ -39,6 +41,13 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStatePacker,
 )
 from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective
+from sglang.srt.layers.communication.k3_shared_weight_stream import (
+    WEIGHT_STREAM_OFF,
+    WEIGHT_STREAM_ON,
+    SharedWeightStream,
+    weight_stream_policy,
+)
+from sglang.srt.layers.communication.k3_tp_sp import TPTokenShard
 from sglang.srt.layers.cp.interleave import (
     cp_interleave_to_sequence_order,
     cp_sequence_to_interleave_order,
@@ -56,6 +65,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.layer_boundary import (
+    BatchVariant,
     ReadoutFusion,
     SumGroup,
     append_stages,
@@ -91,6 +101,7 @@ from sglang.srt.layers.moe import route_quant_handoff
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import (
+    StandardTopKOutput,
     TopK,
     TopKOutputFormat,
     build_precomputed_topk_output,
@@ -120,7 +131,11 @@ from sglang.srt.managers.schedule_batch import (
     MultimodalDataItem,
     MultimodalInputs,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    ForwardMode,
+    PPProxyTensors,
+)
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
@@ -149,7 +164,9 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
 )
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
+    get_forward,
     get_parallel,
     get_platform,
     get_spec,
@@ -174,6 +191,7 @@ logger = logging.getLogger(__name__)
 _EXPERT_WEIGHT_NAME = re.compile(r"experts\.\d+\.w[123]\.")
 _is_hip = is_hip()
 _is_npu = is_npu()
+_is_sail = is_sail()
 _aiter_k3_opt = get_bool_env_var("SGLANG_AITER_K3_OPT")
 
 
@@ -471,6 +489,7 @@ class KimiK3MoE(nn.Module):
         prefix: str = "",
         layer_idx: int = 0,
         alt_stream: Optional[torch.cuda.Stream] = None,
+        enable_tp_sp: bool = False,
     ):
         super().__init__()
         hidden_size = config.hidden_size
@@ -536,7 +555,7 @@ class KimiK3MoE(nn.Module):
             prefix=add_prefix("experts", prefix),
         )
 
-        self.topk = TopK(
+        topk_kwargs = dict(
             top_k=config.num_experts_per_token,
             layer_id=self.layer_idx,
             renormalize=moe_renormalize,
@@ -548,6 +567,9 @@ class KimiK3MoE(nn.Module):
             quant_config=quant_config,
             routed_scaling_factor=self.routed_scaling_factor,
             apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+        )
+        self.topk = TopK(
+            **topk_kwargs,
             # TRT-LLM cannot consume fused-front's row-strided router logits;
             # keep K3's FP32 router and pass precomputed top-k instead.
             output_format=(
@@ -570,6 +592,12 @@ class KimiK3MoE(nn.Module):
             self.experts.runner_backend,
             routing_method_type=self.experts.routing_method_type,
         )
+
+        if enable_tp_sp or get_parallel().enable_cp_tp_group_sharing:
+            self.sp_topk = TopK(
+                **topk_kwargs,
+                output_format=TopKOutputFormat.STANDARD,
+            )
 
         # MegaMoE (deep_gemm fused a2a+GEMM over the EP symm buffer) replaces
         # the routed experts call below. K3 routes ALL batches through it when
@@ -601,17 +629,22 @@ class KimiK3MoE(nn.Module):
             and config.hidden_act == "situ"
         )
 
-        # Shared experts operate on original hidden states. EP a2a gives each
-        # rank a token shard: either replicate the weights, or gather within
-        # the shared-expert TP subgroup and reduce-scatter back to those rows.
+        # EP a2a and TP-SP give each rank a token shard: either replicate the
+        # shared weights, or gather within the shared TP group and RS back.
         parallel = get_parallel()
         requested_shared_tp = parallel.shared_experts_tp_size
         shared_tp = requested_shared_tp
         if shared_tp is None and parallel.enable_shared_experts_attn_tp:
             shared_tp = parallel.attn_tp_size
-        if requested_shared_tp is not None and not self._ep_a2a:
-            raise ValueError("Independent shared-expert TP requires an EP a2a backend.")
-        self._shared_experts_tp1 = self._ep_a2a and shared_tp in (None, 1)
+        if requested_shared_tp is not None and not (self._ep_a2a or enable_tp_sp):
+            raise ValueError(
+                "Independent shared-expert TP requires an EP a2a backend or TP-SP."
+            )
+        self._shared_experts_tp1 = (enable_tp_sp and requested_shared_tp == 1) or (
+            self._ep_a2a and shared_tp in (None, 1)
+        )
+        # This flag controls the ordinary forward (including decode). TP-SP
+        # invokes its padded AG/RS explicitly in forward_tp_sp instead.
         self._shared_experts_tp_comm = (
             self._ep_a2a and shared_tp is not None and shared_tp > 1
         )
@@ -619,7 +652,7 @@ class KimiK3MoE(nn.Module):
         shared_experts_parallel_group = None
         if self._shared_experts_tp1:
             shared_experts_parallel_group = "replicated"
-        elif self._shared_experts_tp_comm:
+        elif self._shared_experts_tp_comm or enable_tp_sp:
             group = (
                 parallel.shared_experts_tp_group
                 if requested_shared_tp is not None
@@ -654,6 +687,21 @@ class KimiK3MoE(nn.Module):
         else:
             self.shared_experts = None
 
+        self._shared_ce_ag = (
+            _is_sail
+            and (enable_tp_sp or parallel.enable_cp_tp_group_sharing)
+            and self.shared_experts is not None
+            and not self._shared_experts_tp1
+            and envs.SGLANG_K3_SHARED_EXPERTS_CE_AG.get()
+        )
+        if self._shared_ce_ag and os.environ.get("NCCL_CUMEM_ENABLE") == "0":
+            raise ValueError(
+                "SGLANG_K3_SHARED_EXPERTS_CE_AG requires NCCL_CUMEM_ENABLE=1"
+            )
+        self._shared_rs_after_fc2_launch = (
+            envs.SGLANG_ENABLE_K3_SHARED_RS_AFTER_FC2_LAUNCH.get()
+        )
+
         # SBO (single batch overlap): shared experts are bf16 + tp1-replicated
         # (~264 MB/layer/rank), the routed path is a2a-latency bound in decode
         # with HBM idle; issue shared on the side stream, join before the tail
@@ -663,6 +711,36 @@ class KimiK3MoE(nn.Module):
             self._ep_a2a
             and self.shared_experts is not None
             and self.alt_stream is not None
+        )
+        # When the shared-expert group is its own communicator (shared TP <
+        # attn TP), the subgroup AG/RS can leave the critical path too: the
+        # whole AG -> MLP -> RS chain runs on the side stream. A communicator
+        # shared with the SP RS/AG (attn TP / full TP) stays on the current
+        # stream, since NCCL gives no ordering across streams on one comm.
+        # Fences keep the side NCCL kernels off MegaMoE: AG must land before
+        # the routed experts start, RS is issued only after they are enqueued,
+        # so the persistent cross-rank MegaMoE never co-runs with a cross-rank
+        # collective. The Shared MLP GEMMs still overlap MegaMoE, as in SBO.
+        # NPU keeps HCCL collectives on the current stream (or uses the
+        # fine-grained dispatch hooks), so side comm is CUDA-only. PPU keeps
+        # them there too until side-stream collectives are verified on it.
+        self._shared_experts_side_comm = (
+            not _is_npu
+            and not _is_sail
+            and (
+                self._uses_shared_experts_side_comm(
+                    self._sbo_shared_overlap and self._shared_experts_tp_comm,
+                    self._shared_experts_tp_group,
+                    (parallel.attn_tp_group, parallel.tp_group),
+                )
+            )
+        )
+        # Set after weight loading by KimiK3LinearForCausalLM on prefill (see
+        # weight_stream_policy); None keeps the activation AG/RS path.
+        self._shared_weight_stream: Optional[SharedWeightStream] = None
+        self._shared_weight_slot: Optional[int] = None
+        self._shared_weight_stream_min_rows = (
+            envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM_MIN_ROWS.get()
         )
 
         if self.use_latent_moe:
@@ -723,6 +801,34 @@ class KimiK3MoE(nn.Module):
             and self.routed_expert_up_proj.weight.is_contiguous()
         )
 
+    @cached_property
+    def _local_mxfp4_front(self) -> bool:
+        """Only the PPU fused W4A4 Standard EP1 runner accepts packed input."""
+        if not (
+            _is_sail
+            and self.use_latent_moe
+            and self.alt_stream is not None
+            and get_moe_a2a_backend().is_none()
+            and get_parallel().moe_ep_size == 1
+            and (
+                envs.SGLANG_K3_TP_SP.get() or get_parallel().enable_cp_tp_group_sharing
+            )
+            and envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.get()
+        ):
+            return False
+        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+        method = self.experts.quant_method
+        return (
+            isinstance(self.experts.dispatcher, StandardDispatcher)
+            and isinstance(method, Mxfp4MoEMethod)
+            and method.runner.runner_backend.is_deep_gemm()
+            and not method.use_deepgemm_mxfp4_w4a8
+            and not method.use_deepgemm_mxfp4_w4a16_valu
+            and not method.use_deepgemm_mxfp4_w4a16_mma
+        )
+
     def _merge_front_weights(self) -> None:
         """Merge shared gate_up + router gate + latent down_proj weights.
 
@@ -737,13 +843,22 @@ class KimiK3MoE(nn.Module):
         """
         if not self.use_latent_moe:
             return
+        # Replicated shared output is added after the routed TP reduction.
+        if (
+            self._shared_experts_tp1
+            and not self._ep_a2a
+            and not self._local_mxfp4_front
+        ):
+            return
         # These merged layouts feed CUDA and ROCm fused front kernels. Keeping the
         # regular parameters on other devices avoids a large transient copy
         # during post-load processing and leaves their native kernels in
         # control of weight layout.
         if not (get_platform().is_cuda or get_platform().is_hip):
             return
-        if self.shared_experts is not None and get_moe_a2a_backend().is_none():
+        if self._local_mxfp4_front:
+            mods = [self.gate, self.routed_expert_down_proj]
+        elif self.shared_experts is not None and get_moe_a2a_backend().is_none():
             mods = [
                 self.shared_experts.gate_up_proj,
                 self.gate,
@@ -787,7 +902,15 @@ class KimiK3MoE(nn.Module):
             self.use_latent_moe
             and self.shared_experts is not None
             and self._front_w is not None
-            and not self._front_is_ep_pair
+            and (
+                not self._front_is_ep_pair
+                or (
+                    self._local_mxfp4_front
+                    and not self._shared_experts_tp1
+                    and self.shared_experts.gate_up_proj.weight.dtype
+                    == self._front_w.dtype
+                )
+            )
             and get_moe_a2a_backend().is_none()
             and self.shared_experts.down_proj.weight.dtype
             in (torch.bfloat16, torch.float16)
@@ -1105,12 +1228,8 @@ class KimiK3MoE(nn.Module):
 
         routed_input, _ = self.routed_expert_down_proj(hidden_states)
         current_stream.wait_stream(self.alt_stream)
-        # Top-k tensors were allocated on alt_stream but are consumed by the
-        # routed experts on current_stream. Tell the caching allocator about
-        # that lifetime before alt_stream is reused for the shared experts.
-        for value in topk_output:
-            if isinstance(value, torch.Tensor):
-                value.record_stream(current_stream)
+        # No record_stream on the top-k tensors (see _forward_unfused): every
+        # later alt_stream allocation follows an alt.wait_stream(current).
         return topk_output, routed_input
 
     def _reduce_shared(self, shared_output: torch.Tensor) -> torch.Tensor:
@@ -1129,29 +1248,104 @@ class KimiK3MoE(nn.Module):
             return self._latent_norm(latent)
         return self._latent_norm(tensor_model_parallel_all_reduce(latent))
 
+    @staticmethod
+    def _uses_shared_experts_side_comm(eligible, shared_group, sp_groups) -> bool:
+        """Side-stream Shared AG/RS needs its own communicator: one shared
+        with the SP RS/AG would see collectives from two streams."""
+        return bool(eligible) and all(shared_group is not g for g in sp_groups)
+
+    def _can_stream_shared_weights(self) -> bool:
+        """Weight streaming replaces the shared AG/RS of a TP-sharded dense
+        bf16 shared MLP that runs on the SBO side stream."""
+        if (
+            _is_npu
+            or _is_hip
+            or self.shared_experts is None
+            or not self._shared_experts_tp_comm
+            or not self._sbo_shared_overlap
+        ):
+            return False
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        linears = (self.shared_experts.gate_up_proj, self.shared_experts.down_proj)
+        return all(
+            isinstance(linear.quant_method, UnquantizedLinearMethod)
+            and linear.weight.dtype == torch.bfloat16
+            for linear in linears
+        )
+
+    def prefetch_shared_weights(self, *, num_rows: int) -> None:
+        """Queue this layer's staging copy ahead of its attention block. Only
+        a hint: _forward_unfused re-decides the path and acquires itself."""
+        if (
+            self._shared_weight_stream is not None
+            and num_rows >= self._shared_weight_stream_min_rows
+        ):
+            self._shared_weight_stream.prefetch(self._shared_weight_slot)
+
     def _gather_shared_expert_inputs(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        gathered_hidden_states = self._alloc_shared_gather_output(hidden_states)
+        return self._gather_shared_expert_inputs_into(
+            gathered_hidden_states, hidden_states
+        )
+
+    # With side comm the Shared AG/RS buffers stay plain allocations on
+    # purpose. Registered as symmetric memory, NCCL 2.29 on a size-2 comm (no
+    # NVLS multicast) moves the AG to a copy-engine path (~320 us vs ~170 us
+    # RING_LL per layer, with pageable HtoD flag copies) and the RS to the LD
+    # symmetric kernel (~290 us vs ~95 us), both on the critical path. Groups
+    # aliased to attn TP / TP keep the symmetric allocation they always had.
+    def _alloc_shared_gather_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
         group = self._shared_experts_tp_group
+        assert group is not None
+        shape = (hidden_states.shape[0] * group.world_size, *hidden_states.shape[1:])
+        if self._shared_experts_side_comm:
+            return hidden_states.new_empty(shape)
         # The attention DP buffer spans the entire attention-TP replica.
         # Size this buffer from the subgroup's actual token shards instead.
         with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
-            gathered = hidden_states.new_empty(
-                (hidden_states.shape[0] * group.world_size, *hidden_states.shape[1:])
-            )
-        group.all_gather_into_tensor(gathered, hidden_states)
-        return gathered
+            return hidden_states.new_empty(shape)
+
+    def _gather_shared_expert_inputs_into(
+        self, gathered_hidden_states: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        group = self._shared_experts_tp_group
+        assert group is not None
+        with self._shared_experts_pynccl():
+            group.all_gather_into_tensor(gathered_hidden_states, hidden_states)
+        return gathered_hidden_states
 
     def _reduce_scatter_shared_experts(
-        self, shared_output: torch.Tensor, hidden_states: torch.Tensor
+        self,
+        shared_output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        local_output: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        output = torch.empty_like(hidden_states)
-        self._shared_experts_tp_group.reduce_scatter_tensor(output, shared_output)
-        return output
+        group = self._shared_experts_tp_group
+        assert group is not None
+        if local_output is None:
+            local_output = torch.empty_like(hidden_states)
+        with self._shared_experts_pynccl():
+            group.reduce_scatter_tensor(local_output, shared_output)
+        return local_output
+
+    def _shared_experts_pynccl(self):
+        # pynccl is disabled outside graph capture unless --enable-symm-mem;
+        # force it so eager Shared AG/RS skip the c10d CPU overhead too. Only
+        # for the shared group's own communicator: when it aliases attn TP /
+        # TP (tp8), its backend choice stays whatever the SP collectives use.
+        pynccl_comm = self._shared_experts_tp_group.pynccl_comm
+        if not self._shared_experts_side_comm or pynccl_comm is None:
+            return nullcontext()
+        return pynccl_comm.change_state(enable=True)
 
     def _forward_shared_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Run TP-sharded shared experts while DeepEP tokens stay scattered."""
+        """Run shared experts while EP-A2A tokens stay rank-local."""
         if not self._shared_experts_tp_comm:
             return self.shared_experts(hidden_states)
 
+        # The Shared MLP returns TP partials for the subgroup's gathered rows.
+        # Only the subgroup RS completes them and restores local row ownership.
         gathered_hidden_states = self._gather_shared_expert_inputs(hidden_states)
         gathered_shared_output = self.shared_experts(gathered_hidden_states)
         return self._reduce_scatter_shared_experts(
@@ -1207,9 +1401,60 @@ class KimiK3MoE(nn.Module):
         shared_output = None
         shared_event = None
         shared_compute_event = None
+        shared_gather_event = None
+        # Side-comm collective buffers: allocated on the current stream and
+        # kept alive here until the tail join, so they need no record_stream.
+        shared_comm_buffers = None
+        # SBO input read on the side stream, held until the tail join for the
+        # same reason (it may be a gathered tensor local to issue_shared).
+        shared_input_keepalive = None
+        # Rank-uniform: SP-MoE shapes match across the subgroup, so every rank
+        # picks the same path and the activation fallback's collectives pair up.
+        weight_stream = self._shared_weight_stream
+        if weight_stream is not None and (
+            hidden_states.shape[0] < self._shared_weight_stream_min_rows
+        ):
+            weight_stream = None
+        if weight_stream is not None:
+            # No-op when the decoder layer already queued it ahead of attention
+            # (prefetch_shared_weights); otherwise the copy is exposed here.
+            weight_stream.prefetch(self._shared_weight_slot)
+        # Nothing in this MoE block is record_stream'd (except the NPU
+        # fine-grained path, which never uses symm mem). Under --enable-symm-mem
+        # the Shared MLP output (down_proj) and the top-k tensors are allocated
+        # from the symmetric pool on alt_stream, and record_stream makes their
+        # reuse wait on event completion, which differs per rank. One rank then
+        # ncclMemAlloc's a new segment while another reuses a block, and the
+        # collective ncclCommWindowRegister on the next symm-context exit
+        # mismatches (hang / "remote process exited"). Lifetimes are ordered
+        # instead: the current stream joins shared_event before these tensors
+        # can be freed, and every alt_stream use first waits on the current
+        # stream, so a freed alt_stream block is reused only after its readers.
+
+        def wait_shared_gather():
+            # Fence before the routed experts: the side-stream AG must not
+            # co-run with MegaMoE (see _shared_experts_side_comm).
+            if shared_gather_event is not None:
+                torch.cuda.current_stream().wait_event(shared_gather_event)
+
+        def issue_shared_reduce_scatter():
+            # Issued after the routed experts are enqueued, so the side RS
+            # waits for both the Shared MLP and MegaMoE, then overlaps the
+            # latent norm / up-proj tail on the current stream.
+            nonlocal shared_output, shared_event
+            if shared_gather_event is None:
+                return
+            local_output = shared_comm_buffers[1]
+            self.alt_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(self.alt_stream):
+                shared_output = self._reduce_scatter_shared_experts(
+                    shared_output, hidden_states, local_output
+                )
+                shared_event = self.alt_stream.record_event()
 
         def issue_shared():
-            nonlocal shared_input, shared_output, shared_event
+            nonlocal shared_input, shared_output, shared_event, shared_gather_event
+            nonlocal shared_comm_buffers, shared_input_keepalive
             if self.shared_experts is None or hidden_states.shape[0] == 0:
                 return
             if fine_grained_overlap:
@@ -1221,14 +1466,43 @@ class KimiK3MoE(nn.Module):
                     shared_input = self._gather_shared_expert_inputs(hidden_states)
                     shared_input.record_stream(self.alt_stream)
                 return
-            if self._sbo_shared_overlap:
+            if weight_stream is not None:
+                # Full-width MLP on local rows, no subgroup collective. The
+                # current stream joins the staging copy first so alt_stream
+                # inherits it; the tail join on shared_event orders the next
+                # prefetch after this read of the staging weights.
+                current_stream = torch.cuda.current_stream()
+                weight_stream.acquire(self._shared_weight_slot)
+                self.alt_stream.wait_stream(current_stream)
+                with torch.cuda.stream(self.alt_stream):
+                    shared_output = weight_stream.forward(
+                        self.shared_experts, hidden_states
+                    )
+                    shared_event = self.alt_stream.record_event()
+            elif self._shared_experts_side_comm:
+                # AG -> MLP on the side stream; RS follows in
+                # issue_shared_reduce_scatter once the routed experts are in.
+                # The current stream joins shared_event before these buffers
+                # (and the caller-owned hidden_states read by the AG) can be
+                # freed, so they need no record_stream.
+                gathered = self._alloc_shared_gather_output(hidden_states)
+                local_output = torch.empty_like(hidden_states)
+                shared_comm_buffers = (gathered, local_output)
+                self.alt_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(self.alt_stream):
+                    shared_input = self._gather_shared_expert_inputs_into(
+                        gathered, hidden_states
+                    )
+                    shared_gather_event = self.alt_stream.record_event()
+                    shared_output = self.shared_experts(shared_input)
+            elif self._sbo_shared_overlap:
                 current_stream = torch.cuda.current_stream()
                 # Keep HCCL collectives on the current stream. The alternate
                 # stream only executes the shared-expert MLP.
                 shared_input = hidden_states
                 if self._shared_experts_tp_comm:
                     shared_input = self._gather_shared_expert_inputs(hidden_states)
-                shared_input.record_stream(self.alt_stream)
+                shared_input_keepalive = shared_input
                 self.alt_stream.wait_stream(current_stream)
                 with torch.cuda.stream(self.alt_stream):
                     shared_output = self.shared_experts(shared_input)
@@ -1238,13 +1512,16 @@ class KimiK3MoE(nn.Module):
 
         def run_experts(expert_input, topk_output):
             if not fine_grained_overlap:
-                return (
+                wait_shared_gather()
+                expert_output = (
                     self._forward_mega_experts(
                         expert_input, topk_output, valid_token_count=valid_token_count
                     )
                     if self._use_mega_moe
                     else self.experts(expert_input, topk_output)
                 )
+                issue_shared_reduce_scatter()
+                return expert_output
 
             def pre_dispatch(dispatcher, dispatch_input, dispatch_topk):
                 nonlocal shared_output, shared_compute_event
@@ -1290,8 +1567,12 @@ class KimiK3MoE(nn.Module):
             # still needs to reduce-scatter its TP-partial MLP output here.
             current_stream = torch.cuda.current_stream()
             current_stream.wait_event(shared_event)
-            shared_output.record_stream(current_stream)
-            if self._shared_experts_tp_comm and not fine_grained_overlap:
+            if (
+                self._shared_experts_tp_comm
+                and not fine_grained_overlap
+                and not self._shared_experts_side_comm
+                and weight_stream is None
+            ):
                 shared_output = self._reduce_scatter_shared_experts(
                     shared_output, hidden_states
                 )
@@ -1323,8 +1604,12 @@ class KimiK3MoE(nn.Module):
             issue_shared()
 
         if not self.use_latent_moe:
+            wait_shared_gather()
             expert_output = self.experts(hidden_states, topk_output)
+            issue_shared_reduce_scatter()
             wait_and_finalize_shared_experts()
+            if self._shared_experts_tp1 and self._routed_needs_reduce:
+                expert_output = tensor_model_parallel_all_reduce(expert_output)
             if shared_output is not None:
                 expert_output = expert_output + shared_output
             return expert_output
@@ -1462,9 +1747,16 @@ class KimiK3MoE(nn.Module):
             self._front_w,
             out_dtype=torch.float32 if self._front_fp32 else None,
         )
-        gate_up, router_logits, routed_input = torch.split(
-            fused, self._front_sizes, dim=-1
-        )
+        if self._front_is_ep_pair:
+            router_logits, routed_input = torch.split(fused, self._front_sizes, dim=-1)
+            # bf16 gate_up, matching the token-shard path's shared_experts call.
+            gate_up = _k3_bf16_gemm(
+                hidden_states, self.shared_experts.gate_up_proj.weight
+            )
+        else:
+            gate_up, router_logits, routed_input = torch.split(
+                fused, self._front_sizes, dim=-1
+            )
         if hidden_states.shape[0] > 1 and _is_hip and not _aiter_k3_opt:
             router_logits = router_logits.contiguous()
         if self._moe_front_needs_dense_bf16:
@@ -1623,6 +1915,194 @@ class KimiK3MoE(nn.Module):
         group.reduce_scatter_tensor(shared_rows, shared_output)
         out_rows, _ = self.routed_expert_up_proj(self._latent_norm(latent_rows))
         return out_rows + shared_rows
+
+    def forward_cp_shard(self, hidden_states, forward_batch):
+        metadata = forward_batch.attn_cp_metadata
+        group = get_parallel().attn_cp_group
+        lengths = metadata.per_rank_logical_token or metadata.per_rank_actual_token
+        shard = TPTokenShard.interleave(
+            hidden_states.shape[0],
+            lengths[group.rank_in_group],
+            has_padding=any(n != hidden_states.shape[0] for n in lengths),
+        )
+        valid_token_count = (
+            metadata.moe_local_token_count if is_in_breakable_cuda_graph() else None
+        )
+        if self._local_mxfp4_front and (
+            valid_token_count is not None
+            or not torch.cuda.is_current_stream_capturing()
+        ):
+            return self._forward_token_shard(
+                hidden_states,
+                shard,
+                valid_token_count=valid_token_count,
+            )
+        return self._forward_cp_shard_rows(shard.all_gather(hidden_states))
+
+    def forward_tp_sp(
+        self,
+        hidden_states: torch.Tensor,
+        shard: TPTokenShard,
+        prefix_sum: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return self._forward_token_shard(hidden_states, shard, prefix_sum)
+
+    def _forward_token_shard(
+        self,
+        hidden_states,
+        shard,
+        prefix_sum=None,
+        *,
+        valid_token_count: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Alternate CPU submissions; leave shared and routed RS independent."""
+        if shard.num_tokens == 0:
+            return hidden_states
+        current = torch.cuda.current_stream()
+        shared_input = None
+        shared_partial = None
+        shared_output = None
+        shared_event = None
+        shared_group = self._shared_experts_tp_group
+        if get_parallel().enable_cp_tp_group_sharing:
+            shared_group = get_parallel().shared_experts_tp_group
+        registered_output = None
+        capturing = torch.cuda.is_current_stream_capturing()
+        if self._shared_ce_ag and (not capturing or valid_token_count is not None):
+            from sglang.srt.layers.communication.k3_shared_ce_ag import (
+                prepare_shared_ce_gather,
+            )
+
+            registered_output = prepare_shared_ce_gather(
+                hidden_states, shard, shared_group, capturing=capturing
+            )
+        if self.shared_experts is not None:
+            # Fork before the routed front, and do not wait on main again:
+            # shared GEMMs must be free to overlap the later routed AG.
+            self.alt_stream.wait_stream(current)
+            with torch.cuda.stream(self.alt_stream):
+                if not self._shared_experts_tp1:
+                    shared_input = shard.all_gather(
+                        hidden_states, shared_group, registered_output=registered_output
+                    )
+                elif shard.local_size:
+                    shared_input = hidden_states
+
+        pre_quantized = (
+            self._local_mxfp4_front
+            and hidden_states.dtype == torch.bfloat16
+            and not capturing
+        )
+        local_hidden = (
+            hidden_states
+            if valid_token_count is not None
+            else hidden_states[: shard.valid_size]
+        )
+        if local_hidden.shape[0]:
+            if pre_quantized and self._front_w is not None and self._front_is_ep_pair:
+                front = _k3_bf16_gemm(
+                    local_hidden, self._front_w, out_dtype=torch.float32
+                )
+                router_logits, routed_input = front.split(self._front_sizes, dim=-1)
+                routed_input = routed_input.to(torch.bfloat16).contiguous()
+            else:
+                router_logits = self.gate(local_hidden)
+                routed_input = (
+                    self.routed_expert_down_proj(local_hidden)[0]
+                    if self.use_latent_moe
+                    else local_hidden
+                )
+            topk = self.sp_topk(local_hidden, router_logits)
+        else:
+            topk = self.sp_topk.empty_topk_output(hidden_states.device)
+            routed_input = hidden_states.new_empty((0, self.moe_hidden_size))
+        topk_weights, topk_ids = topk.topk_weights, topk.topk_ids
+        if valid_token_count is not None:
+            padding = torch.arange(local_hidden.shape[0], device=local_hidden.device)
+            padding = (padding >= valid_token_count)[:, None]
+            routed_input = routed_input.masked_fill(padding, 0)
+            topk_weights = topk_weights.masked_fill(padding, 0)
+            topk_ids = topk_ids.masked_fill(padding, -1)
+        if pre_quantized:
+            from sglang.srt.layers.quantization.ppu_mxfp4_utils import downcast_to_mxfp4
+
+            quant, scale = downcast_to_mxfp4(
+                routed_input, axis=1, enable_fused_moe=True
+            )
+            routed_tensors = (quant, scale, topk_weights, topk_ids)
+        else:
+            routed_tensors = (routed_input, topk_weights, topk_ids)
+        packed = shard.pack_moe_inputs(*routed_tensors)
+        gathered = shard.all_gather(packed)
+
+        # Queue main's AG before issuing any shared GEMM on the CPU.
+        if shared_input is not None:
+            with torch.cuda.stream(self.alt_stream):
+                shared_partial = self.shared_experts(shared_input)
+
+        def submit_shared_rs(
+            layout_ready_event: Optional[torch.cuda.Event] = None,
+        ) -> None:
+            nonlocal shared_output, shared_event
+            with torch.cuda.stream(self.alt_stream):
+                if layout_ready_event is not None:
+                    self.alt_stream.wait_event(layout_ready_event)
+                shared_output = shard.reduce_scatter(shared_partial, shared_group)
+                shared_event = self.alt_stream.record_event()
+
+        unpacked = shard.unpack_moe_inputs(gathered, *routed_tensors)
+        pre_quant = None
+        if pre_quantized:
+            from sglang.srt.layers.moe.token_dispatcher.standard import (
+                Mxfp4RoutedInputPreQuant,
+            )
+
+            routed_input, scale, topk_weights, topk_ids = unpacked
+            pre_quant = Mxfp4RoutedInputPreQuant(
+                routed_input,
+                scale,
+                self.moe_hidden_size,
+                submit_shared_rs=(
+                    submit_shared_rs
+                    if self._shared_rs_after_fc2_launch
+                    and shared_partial is not None
+                    and not self._shared_experts_tp1
+                    else None
+                ),
+            )
+        else:
+            routed_input, topk_weights, topk_ids = unpacked
+        # Padding carries zero weights; -1 also prevents expert workspace slots
+        # being consumed by rows that do not belong to a request.
+        if valid_token_count is None and shard.has_padding:
+            topk_ids.masked_fill_(topk_weights == 0, -1)
+        topk_output = StandardTopKOutput(topk_weights, topk_ids, router_logits=None)
+        expert_output = (
+            self.experts(routed_input, topk_output, pre_quant_input=pre_quant)
+            if pre_quantized
+            else self.experts(routed_input, topk_output)
+        )
+        if shared_partial is not None and shared_event is None:
+            if self._shared_experts_tp1:
+                shared_output = shared_partial
+                shared_event = self.alt_stream.record_event()
+            else:
+                submit_shared_rs()
+
+        expert_output = shard.reduce_scatter(expert_output)
+        if shard.local_size and self.use_latent_moe:
+            out = self.routed_expert_up_proj(self._latent_norm(expert_output))[0]
+        elif self.use_latent_moe:
+            out = hidden_states.new_empty((0, hidden_states.shape[1]))
+        else:
+            out = expert_output
+        if shared_event is not None:
+            current.wait_event(shared_event)
+            out = out + shared_output
+        # Keep both branches' inputs/outputs alive until the join. The next
+        # alt allocation follows alt.wait_stream(main), ordering reuse after
+        # main's last read without record_stream on symmetric allocations.
+        return out if prefix_sum is None else out + prefix_sum
 
     def forward(
         self,
@@ -2737,6 +3217,7 @@ def _stage_facts(
     builds a layer. ``bank`` is the layer's own reads and updates of the
     attention-residual bank; without it, the stages declare what those do."""
     is_moe = _is_moe_layer(config, layer_idx)
+    tp_sp = envs.SGLANG_K3_TP_SP.get()
     # Under attention DP the FFN input is read on this rank's rows
     # once the attention's sum is complete, then gathered.
     attn_ops = {}
@@ -2775,7 +3256,7 @@ def _stage_facts(
         # reads full context and its output sums over TP.
         attn_ops["tp_group"] = SumGroup.TP
     return (
-        declare_attn(**attn_ops),
+        declare_attn(**attn_ops, sequence_parallel=tp_sp),
         declare_ffn(
             **ffn_ops,
             sparse=is_moe,
@@ -2788,9 +3269,17 @@ def _stage_facts(
             ),
             # A latent MoE completes its output sum together with
             # the latent reduction its norm needs.
-            output_complete=is_moe and _uses_latent_moe(config),
+            output_complete=is_moe
+            and (
+                _uses_latent_moe(config)
+                or (tp_sp and get_parallel().shared_experts_tp_size == 1)
+            ),
             # Under CP-TP group sharing it completes that sum onto this rank's
             # CP rows of a CP extend instead (KimiK3MoE._forward_cp_shard_rows).
+            gathers_cp_input=is_moe
+            and _uses_latent_moe(config)
+            and get_parallel().enable_cp_tp_group_sharing
+            and _is_sail,
             output_on_cp_shards=is_moe
             and _uses_latent_moe(config)
             and get_parallel().enable_cp_tp_group_sharing,
@@ -2858,6 +3347,7 @@ class KimiK3DecoderLayer(nn.Module):
                 layer_idx=layer_idx,
                 prefix=f"{prefix}.mlp",
                 alt_stream=alt_streams[0] if alt_streams is not None else None,
+                enable_tp_sp=envs.SGLANG_K3_TP_SP.get(),
             )
         else:
             self.mlp = KimiK3MLP(
@@ -2943,6 +3433,16 @@ class KimiK3DecoderLayer(nn.Module):
             )
         return ()
 
+    def _prefetch_shared_weights(self, *, num_rows: int) -> None:
+        # Issued after the attention input's SP all-gather and before the
+        # attention compute, so the copy-engine weight pull shares NVLink with
+        # neither the SP collectives nor MegaMoE.
+        if not self._is_moe_layer:
+            return
+        if self._sp_moe:
+            num_rows //= get_parallel().attn_tp_size
+        self.mlp.prefetch_shared_weights(num_rows=num_rows)
+
     def _run_self_attn(
         self,
         hidden_states: torch.Tensor,
@@ -2960,6 +3460,7 @@ class KimiK3DecoderLayer(nn.Module):
             original_mode is not None and original_mode.is_idle()
         ):
             return hidden_states
+        self._prefetch_shared_weights(num_rows=hidden_states.shape[0])
 
         # MLA layers with q_lora_rank read their latent inputs from the
         # attention-TP context.
@@ -2994,16 +3495,45 @@ class KimiK3DecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
         capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
+        tp_token_shard: Optional[TPTokenShard] = None,
     ) -> torch.Tensor:
+        shard = tp_token_shard
+        variant = BatchVariant.SEQUENCE_PARALLEL if shard is not None else None
         hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture_gathered=capture_gathered
+            hidden_states,
+            forward_batch,
+            variant=variant,
+            capture_gathered=capture_gathered,
         )
+        if shard is not None:
+            hidden_states = shard.all_gather(hidden_states)
         hidden_states = self._run_self_attn(
             hidden_states, positions, forward_batch, zero_allocator
         )
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
-        if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
+        if shard is not None:
+            hidden_states = shard.reduce_scatter(hidden_states)
+        hidden_states = self.attn_boundary.finish(
+            hidden_states, forward_batch, variant=variant
+        )
+        hidden_states = self.ffn_boundary.prepare(
+            hidden_states, forward_batch, variant=variant
+        )
+        if shard is not None:
+            if self._is_moe_layer:
+                hidden_states = self.mlp.forward_tp_sp(
+                    hidden_states,
+                    shard,
+                    prefix_sum=(
+                        residual_batch.written_residual(forward_batch)
+                        if self._ffn_writes_stream
+                        else None
+                    ),
+                )
+            elif shard.num_tokens:
+                hidden_states = shard.reduce_scatter(
+                    self.mlp(shard.all_gather(hidden_states))
+                )
+        elif isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
             if is_interleave_extend(forward_batch):
                 from sglang.srt.layers.cp.base import get_cp_strategy
 
@@ -3030,10 +3560,14 @@ class KimiK3DecoderLayer(nn.Module):
                 prefix_sum=residual_batch.written_residual(forward_batch),
             )
         elif self.ffn_boundary.outputs_on_cp_shards(forward_batch):
-            hidden_states = self.mlp(hidden_states, cp_shard_rows=True)
+            hidden_states = (
+                self.mlp.forward_cp_shard(hidden_states, forward_batch)
+                if _is_sail
+                else self.mlp(hidden_states, cp_shard_rows=True)
+            )
         else:
             hidden_states = self.mlp(hidden_states)
-        return self.ffn_boundary.finish(hidden_states, forward_batch)
+        return self.ffn_boundary.finish(hidden_states, forward_batch, variant=variant)
 
 
 class KimiK3LinearModel(nn.Module):
@@ -3050,6 +3584,26 @@ class KimiK3LinearModel(nn.Module):
         self.pp_group = get_parallel().pp_group
         self.dspark_layers_to_capture: Optional[list[int]] = None
         self._dp_attention = is_dp_attention_enabled()
+        self._tp_sp = envs.SGLANG_K3_TP_SP.get()
+        if self._tp_sp:
+            parallel = get_parallel()
+            if (
+                parallel.tp_size <= 1
+                or self._dp_attention
+                or parallel.moe_ep_size != 1
+                or parallel.attn_cp_size != 1
+                or parallel.attn_dcp_size != 1
+                or parallel.moe_dp_size != 1
+                or parallel.dwdp_size != 1
+                or not get_moe_a2a_backend().is_none()
+                or get_spec().speculative_algorithm is not None
+                or get_exec().graph.cuda_graph_config.prefill.backend != "disabled"
+            ):
+                raise ValueError(
+                    "K3 TP-SP requires TP > 1, no attention DP, EP/CP/DCP/MoE-DP/"
+                    "DWDP = 1, moe-a2a-backend=none, no speculative decoding, "
+                    "and prefill CUDA Graph disabled."
+                )
         # Whether K3's SP collective is enabled on this rank, which the layers'
         # stage declarations depend on: settled once, before any is built.
         sp_collective = k3_sp_collective.enabled()
@@ -3146,12 +3700,47 @@ class KimiK3LinearModel(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> torch.Tensor:
+        if not self._tp_sp or forward_batch.forward_mode not in (
+            ForwardMode.EXTEND,
+            ForwardMode.MIXED,
+        ):
+            return self._forward(
+                input_ids, positions, forward_batch, inputs_embeds, pp_proxy_tensors
+            )
+        shard = TPTokenShard(positions.shape[0])
+        # Unequal local rows and interleaved stream allocations cannot use
+        # collective symmetric-memory registration. Restore decode's setting.
+        with (
+            get_exec().comm.override(enable_symm_mem=False),
+            get_forward().scoped(attn_tp_sequence_sharded=True),
+        ):
+            return self._forward(
+                input_ids,
+                positions,
+                forward_batch,
+                inputs_embeds,
+                pp_proxy_tensors,
+                tp_token_shard=shard,
+            )
+
+    def _forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        inputs_embeds: torch.Tensor | None = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        tp_token_shard: Optional[TPTokenShard] = None,
+    ) -> torch.Tensor:
+        shard = tp_token_shard
         if get_parallel().pp_group.is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:
                 hidden_states = self.embed_tokens(input_ids)
             residual_batch.start(forward_batch)
+            if shard is not None:
+                hidden_states = hidden_states[shard.rows]
         elif self.attn_bank is not None:
             # The bank's wire carries the stream head written: the sending rank
             # folds it in before the handoff.
@@ -3162,6 +3751,9 @@ class KimiK3LinearModel(nn.Module):
             hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
                 pp_proxy_tensors, forward_batch
             )
+
+        if shard is not None and not self.pp_group.is_first_rank:
+            assert pp_proxy_tensors["__k3_tp_sp_layout__"] == shard.pp_layout
 
         total_num_layers = self.end_layer - self.start_layer
         device = hidden_states.device
@@ -3219,6 +3811,7 @@ class KimiK3LinearModel(nn.Module):
                         if captures_at_input and i - 1 in captures
                         else None
                     ),
+                    tp_token_shard=shard,
                 )
             if (
                 not captures_at_input
@@ -3235,10 +3828,16 @@ class KimiK3LinearModel(nn.Module):
                 hidden_states = residual_batch.fold(hidden_states, forward_batch)
             proxy_tensors = residual_batch.to_pp(hidden_states, forward_batch)
             if self.attn_bank is not None:
+                bank = self.attn_bank.require()
                 proxy_tensors.tensors["attn_res_bank"] = (
-                    self.attn_bank.require().block_residual
+                    bank.block_residual[:, : bank.num_valid_blocks].contiguous()
+                    if shard is not None
+                    else bank.block_residual
                 )
                 self.attn_bank.close()
+            if shard is not None:
+                proxy_tensors.tensors[PP_SHARDED_KEYS] = tuple(proxy_tensors.tensors)
+                proxy_tensors.tensors["__k3_tp_sp_layout__"] = shard.pp_layout
             if aux_hidden_states:
                 proxy_tensors.tensors["dspark_hidden_states"] = torch.cat(
                     aux_hidden_states, dim=-1
@@ -3258,6 +3857,9 @@ class KimiK3LinearModel(nn.Module):
         )
         if self.attn_bank is not None:
             self.attn_bank.close()
+
+        if shard is not None:
+            hidden_states = shard.all_gather(hidden_states)
 
         if packs_aux:
             return hidden_states, aux_hidden_states.finalize()
@@ -3821,6 +4423,8 @@ class KimiK3LinearForCausalLM(nn.Module):
             ):
                 layer.self_attn.indexer.prepare_merged_k_gate()
 
+        self._setup_shared_weight_stream()
+
         for layer in self.model.layers:
             if isinstance(layer, PPMissingLayer) or not isinstance(
                 layer.self_attn, KimiK3DeltaAttention
@@ -3843,6 +4447,67 @@ class KimiK3LinearForCausalLM(nn.Module):
             ):
                 rank0_log("Precompiled the Kimi-K3 KDA prefill kernel.")
             break
+
+    def _setup_shared_weight_stream(self) -> None:
+        """Move the local MoE layers' shared-expert shards into one IPC pool and
+        chain their staging copies in forward order, on the PD roles that pull
+        weights (weight_stream_policy). Must run before KV-cache sizing and
+        CUDA graph capture; idempotent across post-load calls."""
+        env = envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM
+        disaggregation_mode = get_disagg().disaggregation_mode
+        # PPU streams only when asked: the CUDA IPC, copy-engine memcpy and
+        # graph-captured copies this needs are unverified there.
+        policy = weight_stream_policy(
+            disaggregation_mode=disaggregation_mode,
+            env_value=env.get() if env.is_set() else (False if _is_sail else None),
+        )
+        if policy == WEIGHT_STREAM_OFF:
+            if disaggregation_mode == "decode" and env.is_set() and env.get():
+                rank0_log(
+                    "SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM is ignored on decode: "
+                    "decode shared-expert TP all-gathers the activations."
+                )
+            return
+        moes = [
+            layer.mlp
+            for layer in self.model.layers
+            if not isinstance(layer, PPMissingLayer)
+            and isinstance(layer.mlp, KimiK3MoE)
+            and layer.mlp.shared_experts is not None
+        ]
+        if not moes or moes[0]._shared_weight_stream is not None:
+            return
+        # Every rank of the subgroup sees the same layers and server args, so
+        # all of them reach the same decision below (the activation fallback's
+        # collectives still pair up).
+        if not all(moe._can_stream_shared_weights() for moe in moes):
+            if policy == WEIGHT_STREAM_ON:
+                raise ValueError(
+                    "SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM needs CUDA, an EP a2a "
+                    "backend, --shared-experts-tp-size > 1 and dense bf16 shared "
+                    "experts."
+                )
+            return
+        from sglang.srt.distributed.parallel_state import in_the_same_node_as
+
+        group = moes[0]._shared_experts_tp_group
+        if policy != WEIGHT_STREAM_ON and not all(
+            in_the_same_node_as(group.cpu_group, source_rank=0)
+        ):
+            rank0_log(
+                "K3 shared-expert weight streaming is off: the shared-expert TP "
+                "subgroup spans nodes; prefill keeps the activation AG/RS."
+            )
+            return
+        stream = SharedWeightStream(
+            mlps=[moe.shared_experts for moe in moes],
+            cpu_group=group.cpu_group,
+            rank=group.rank_in_group,
+            world_size=group.world_size,
+        )
+        for slot, moe in enumerate(moes):
+            moe._shared_weight_stream = stream
+            moe._shared_weight_slot = slot
 
 
 class KimiK3ForConditionalGeneration(nn.Module):
@@ -3976,6 +4641,21 @@ class KimiK3ForConditionalGeneration(nn.Module):
         if self.language_model is None:
             raise AttributeError("lm_head is not available in encoder-only mode")
         return self.language_model.lm_head
+
+    # CP BCG replays the text body directly, then uses this outer wrapper
+    # for the gather/logits tail. Keep the aux flag live: DFlash enables its
+    # target taps after model construction.
+    @property
+    def pp_group(self):
+        return self.language_model.pp_group
+
+    @property
+    def capture_aux_hidden_states(self):
+        return self.language_model.capture_aux_hidden_states
+
+    @property
+    def logits_processor(self):
+        return self.language_model.logits_processor
 
     def get_pp_proxy_dspark_hidden_size(self) -> int:
         if self.language_model is None:

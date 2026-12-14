@@ -56,6 +56,16 @@ class Parallel(msgspec.Struct):
             aliases=["--decode-context-parallel-size"],
         ),
     ] = 1
+    dcp_kv_layout: A[
+        str,
+        Arg(
+            help="KV layout for decode-context parallelism. 'token' keeps the "
+            "existing token-stripe layout; 'page' enables the DCP page "
+            "interleave layout on supported decode servers only. DCP1 prefill "
+            "servers send according to the decode layout without this option.",
+            choices=["token", "page"],
+        ),
+    ] = "token"
     pp_size: A[
         int,
         Arg(
@@ -91,13 +101,17 @@ class Parallel(msgspec.Struct):
     load_balance_method: A[
         str,
         Arg(
-            help="The load balancing strategy for data parallelism.",
+            help="The load balancing strategy for data parallelism. "
+            "context_bucket balances context-length distributions among DP "
+            "ranks with similar outstanding request counts "
+            "(disaggregated decode, PP=1, fixed DP topology only).",
             choices=[
                 "auto",
                 "round_robin",
                 "follow_bootstrap_room",
                 "total_requests",
                 "total_tokens",
+                "context_bucket",
             ],
         ),
     ] = "auto"
@@ -231,9 +245,13 @@ class Parallel(msgspec.Struct):
     ] = False
     shared_experts_tp_size: A[
         Optional[int],
-        "Shared-expert TP size for Kimi-K3 with an expert-parallel all-to-all "
-        "backend. Must divide attention TP size. Overrides "
-        "--enable-shared-experts-attn-tp when set; 1 replicates the weights.",
+        Arg(
+            help="Shared-expert TP size for Kimi-K3. With an expert-parallel all-to-all "
+            "backend, must divide attention TP size; with TP-SP, must be 1 or full TP. Overrides "
+            "--enable-shared-experts-attn-tp when set; 1 replicates the weights. "
+            "Defaults to full TP with TP-SP.",
+            resolvable=True,
+        ),
     ] = None
     enable_dense_mlp_attn_tp: A[
         bool,
