@@ -287,16 +287,19 @@ def test_parallel_group_construction_tp8_attn_cp2(custom_allreduce_enabled):
 
 @pytest.mark.parametrize("enable_symm_mem", [False, True])
 @pytest.mark.parametrize(
-    ("shared_size", "expected"),
+    ("shared_size", "attn_dp", "stream_weights", "expected"),
     [
-        (2, [[0, 1], [2, 3], [4, 5], [6, 7]]),
-        (4, [[0, 1, 2, 3], [4, 5, 6, 7]]),
+        (2, 1, False, [[0, 1], [2, 3], [4, 5], [6, 7]]),
+        (4, 1, False, [[0, 1, 2, 3], [4, 5, 6, 7]]),
+        (4, 2, True, [[0, 1, 2, 3], [4, 5, 6, 7]]),
+        (None, 2, True, [[0, 1, 2, 3], [4, 5, 6, 7]]),
+        (8, 1, True, [list(range(8))]),
     ],
 )
 def test_shared_experts_tp_groups_stay_within_attention_tp(
-    shared_size, expected, enable_symm_mem
+    shared_size, attn_dp, stream_weights, expected, enable_symm_mem
 ):
-    """Independent SharedTP partitions a TP8 attention group contiguously."""
+    """PPU weight streaming needs its own PCCL group even at attention TP width."""
     world_size = 8
     with (
         patch.object(parallel_state, "_WORLD", None),
@@ -334,9 +337,24 @@ def test_shared_experts_tp_groups_stay_within_attention_tp(
             publish_build_topology(
                 tp_size=8,
                 pp_size=1,
+                attn_dp_size=attn_dp,
+                enable_shared_experts_attn_tp=shared_size is None,
                 shared_experts_tp_size=shared_size,
             )
-            parallel_state.initialize_model_parallel(enable_symm_mem=enable_symm_mem)
+            with (
+                patch.object(parallel_state, "is_sail", return_value=stream_weights),
+                parallel_state.envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM.override(
+                    stream_weights
+                ),
+            ):
+                parallel_state.initialize_model_parallel(
+                    enable_symm_mem=enable_symm_mem
+                )
+
+        assert (
+            parallel_state.get_shared_experts_tp_group()
+            is not parallel_state.get_attn_tp_group()
+        )
 
         assert created_groups["shared_experts_tp"] == expected
         # Shared AG/RS always use pynccl (lower CPU cost than c10d), with or
