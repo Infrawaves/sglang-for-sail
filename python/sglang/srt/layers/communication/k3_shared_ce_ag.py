@@ -24,6 +24,16 @@ def prepare_shared_ce_gather(
     """Register before the fork in eager mode; reuse registered storage in capture."""
     if group is None or group.ranks != shard.group.ranks:
         raise ValueError("Shared-expert CE AllGather requires full shared TP")
+    return shared_ce_gather_output(
+        local, group, rows=shard.padded_size, capturing=capturing
+    )
+
+
+def shared_ce_gather_output(
+    local: torch.Tensor, group, *, rows: int, capturing: bool = False
+) -> torch.Tensor:
+    """The first ``rows`` rows of ``group``'s process-lifetime registered
+    receive window for gathers of ``local``-shaped rows."""
     comm = group.pynccl_comm
     if comm is None or not comm.available:
         raise RuntimeError("Shared-expert CE AllGather requires a PCCL communicator")
@@ -31,7 +41,6 @@ def prepare_shared_ce_gather(
         f"k3_shared_ce_ag:{group.unique_name}:{local.device}:"
         f"{local.dtype}:{tuple(local.shape[1:])}"
     )
-    rows = shard.padded_size
 
     def allocate() -> torch.Tensor:
         """Allocate a process-lifetime window before graph capture."""

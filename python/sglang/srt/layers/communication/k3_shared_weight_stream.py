@@ -16,7 +16,7 @@ from __future__ import annotations
 import ctypes
 import logging
 from types import SimpleNamespace
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import msgspec
 import torch
@@ -126,6 +126,27 @@ def slot_copy_plan(
     return ops
 
 
+def _shard_geometry(mlps: List[torch.nn.Module]):
+    """(hidden, shard, dtype, device) shared by every layer's TP shards."""
+    hidden, shard = mlps[0].down_proj.weight.shape
+    dtype = mlps[0].down_proj.weight.dtype
+    device = mlps[0].down_proj.weight.device
+    for mlp in mlps:
+        gate_up = mlp.gate_up_proj.weight
+        down = mlp.down_proj.weight
+        if (
+            gate_up.shape != (2 * shard, hidden)
+            or down.shape != (hidden, shard)
+            or gate_up.dtype != dtype
+            or down.dtype != dtype
+        ):
+            raise ValueError(
+                "Shared-expert weight streaming needs identical dense "
+                "shared MLP shards in every MoE layer."
+            )
+    return hidden, shard, dtype, device
+
+
 class _DeviceBuffer:
     """Exposes a raw cudaMalloc pointer to torch.as_tensor."""
 
@@ -158,22 +179,7 @@ class SharedWeightStream:
                 "SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM needs the shared-expert "
                 "TP subgroup on one node (CUDA IPC)."
             )
-        hidden, shard = mlps[0].down_proj.weight.shape
-        dtype = mlps[0].down_proj.weight.dtype
-        device = mlps[0].down_proj.weight.device
-        for mlp in mlps:
-            gate_up = mlp.gate_up_proj.weight
-            down = mlp.down_proj.weight
-            if (
-                gate_up.shape != (2 * shard, hidden)
-                or down.shape != (hidden, shard)
-                or gate_up.dtype != dtype
-                or down.dtype != dtype
-            ):
-                raise ValueError(
-                    "Shared-expert weight streaming needs identical dense "
-                    "shared MLP shards in every MoE layer."
-                )
+        hidden, shard, dtype, device = _shard_geometry(mlps)
 
         self._lib = CudaRTLibrary()
         block = shard * hidden
@@ -351,3 +357,128 @@ class SharedWeightStream:
         return mlp.down_proj.quant_method.apply(
             layer=self._down, x=mlp.act_fn(gate_up)
         )
+
+
+def rank_major_slot_views(
+    pool: torch.Tensor, *, slot: int, shard: int, hidden: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Slot ``slot`` of a rank-major pool as its (gate_up, down^T) shards.
+
+    A slot is [gate_up shard (2*shard, hidden) | down^T shard (shard, hidden)],
+    both contiguous, so an AllGather of each over the shared TP group lands
+    rank-major: gate_up as [g0; u0; g1; u1; ...] and down^T as the TP1 down^T.
+    """
+    block = shard * hidden
+    base = slot * 3 * block
+    gate_up = pool[base : base + 2 * block].view(2 * shard, hidden)
+    down_t = pool[base + 2 * block : base + 3 * block].view(shard, hidden)
+    return gate_up, down_t
+
+
+def rank_major_act(
+    gate_up_out: torch.Tensor, act_fn, *, world_size: int
+) -> torch.Tensor:
+    """Gate-and-up activation of a rank-major [g0 u0 g1 u1 ...] gate_up
+    output: each rank's (gate, up) halves are one row of a (T*N, 2*shard)
+    view. The result's columns are rank-major, i.e. TP1 order."""
+    rows, width = gate_up_out.shape
+    shard = width // (2 * world_size)
+    out = act_fn(gate_up_out.view(rows * world_size, 2 * shard))
+    return out.view(rows, world_size * shard)
+
+
+class PcclSharedWeightStream:
+    """SharedWeightStream for PPU: each layer is staged by two zero-SM PCCL
+    CE AllGathers (pcclAllGatherCe) of rank-major shards. The IPC pulls of
+    SharedWeightStream assume a full mesh; PPU's 2x4 topology needs PCCL's
+    two-stage CE AllGather to reach the peers without a direct link."""
+
+    def __init__(self, *, mlps: List[torch.nn.Module], group):
+        from sglang.srt.utils.cuda_vmm_utils import tensor_from_pointer
+
+        hidden, shard, dtype, device = _shard_geometry(mlps)
+        comm = group.pynccl_comm
+        if comm is None or not comm.available:
+            raise RuntimeError(
+                "PPU shared-expert weight streaming requires a PCCL communicator"
+            )
+        self._comm = comm
+        self._world_size = world_size = group.world_size
+        block = shard * hidden
+        # Plain allocation: AllGather send buffers need no symmetric window.
+        pool = torch.empty(3 * block * len(mlps), dtype=dtype, device=device)
+        self._slots = []
+        # The pool replaces the module parameters, so the activation path and
+        # weight reloads keep working on the same storage; down is kept as the
+        # transposed view of its contiguous down^T shard.
+        for slot, mlp in enumerate(mlps):
+            gate_up, down_t = rank_major_slot_views(
+                pool, slot=slot, shard=shard, hidden=hidden
+            )
+            gate_up.copy_(mlp.gate_up_proj.weight.data)
+            down_t.copy_(mlp.down_proj.weight.data.t())
+            mlp.gate_up_proj.weight.data = gate_up
+            mlp.down_proj.weight.data = down_t.t()
+            self._slots.append((gate_up, down_t))
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+
+        full = shard * world_size
+        elem = torch.empty((), dtype=dtype).element_size()
+        nbytes = 3 * full * hidden * elem
+        # pcclAllGatherCe needs a device-backed symmetric receive window.
+        with torch.cuda.device(device):
+            ptr = comm.nccl.ncclMemAlloc(nbytes)
+            if not comm.register_comm_window_raw(ptr, nbytes):
+                raise RuntimeError(
+                    "PCCL did not register the shared-expert staging window"
+                )
+        staging = tensor_from_pointer(
+            ptr, nbytes, shape=(3 * full * hidden,), dtype=dtype, device_id=device.index
+        )
+        self._staging_gate_up = staging[: 2 * full * hidden].view(2 * full, hidden)
+        self._staging_down_t = staging[2 * full * hidden :].view(full, hidden)
+        # Stand-ins for the linear layers: quant_method.apply only reads .weight.
+        self._gate_up = SimpleNamespace(weight=self._staging_gate_up)
+        self._down = SimpleNamespace(weight=self._staging_down_t.t())
+        self._copy_stream = torch.cuda.Stream()
+        # Slot whose AllGathers are queued on the copy stream, not yet acquired.
+        self._pending_slot: Optional[int] = None
+        logger.info(
+            "K3 shared-expert weight streaming (PCCL CE AllGather over %d ranks): "
+            "%d layers, pool %.2f GiB, staging %.2f GiB",
+            world_size,
+            len(mlps),
+            pool.numel() * elem / 2**30,
+            nbytes / 2**30,
+        )
+
+    def prefetch(self, slot: Optional[int]) -> None:
+        """Queue the AllGathers of ``slot`` after all work on the current
+        stream, which must already have joined every reader of the staging
+        weights. Under an enclosing capture they are recorded into it."""
+        if slot is None or slot == self._pending_slot:
+            return
+        self._copy_stream.wait_stream(torch.cuda.current_stream())
+        gate_up, down_t = self._slots[slot]
+        # all_gather_ce is a silent no-op on a disabled communicator.
+        with torch.cuda.stream(self._copy_stream), self._comm.change_state(
+            enable=True
+        ):
+            self._comm.all_gather_ce(self._staging_gate_up, gate_up)
+            self._comm.all_gather_ce(self._staging_down_t, down_t)
+        self._pending_slot = slot
+
+    def acquire(self, slot: int) -> None:
+        """Make the current stream wait until ``slot`` is staged."""
+        self.prefetch(slot)
+        torch.cuda.current_stream().wait_stream(self._copy_stream)
+        self._pending_slot = None
+
+    def forward(self, mlp: torch.nn.Module, hidden_states: torch.Tensor):
+        """Full-width shared MLP on the staged weights (call after acquire)."""
+        gate_up = mlp.gate_up_proj.quant_method.apply(
+            layer=self._gate_up, x=hidden_states
+        )
+        act = rank_major_act(gate_up, mlp.act_fn, world_size=self._world_size)
+        return mlp.down_proj.quant_method.apply(layer=self._down, x=act)

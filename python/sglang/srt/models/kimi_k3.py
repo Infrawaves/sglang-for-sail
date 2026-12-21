@@ -14,7 +14,7 @@ from collections.abc import Iterable
 from contextlib import nullcontext
 from functools import cached_property
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import torch
 from torch import nn
@@ -44,6 +44,7 @@ from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective
 from sglang.srt.layers.communication.k3_shared_weight_stream import (
     WEIGHT_STREAM_OFF,
     WEIGHT_STREAM_ON,
+    PcclSharedWeightStream,
     SharedWeightStream,
     weight_stream_policy,
 )
@@ -694,7 +695,16 @@ class KimiK3MoE(nn.Module):
             and not self._shared_experts_tp1
             and envs.SGLANG_K3_SHARED_EXPERTS_CE_AG.get()
         )
-        if self._shared_ce_ag and os.environ.get("NCCL_CUMEM_ENABLE") == "0":
+        # EP shared TP (MegaMoE): the activation AG of _forward_unfused, which
+        # _shared_ce_ag (token-shard forward only) does not cover.
+        self._shared_ep_ce_ag = (
+            _is_sail
+            and self._shared_experts_tp_comm
+            and envs.SGLANG_K3_SHARED_EXPERTS_CE_AG.get()
+        )
+        if (self._shared_ce_ag or self._shared_ep_ce_ag) and os.environ.get(
+            "NCCL_CUMEM_ENABLE"
+        ) == "0":
             raise ValueError(
                 "SGLANG_K3_SHARED_EXPERTS_CE_AG requires NCCL_CUMEM_ENABLE=1"
             )
@@ -737,8 +747,15 @@ class KimiK3MoE(nn.Module):
         )
         # Set after weight loading by KimiK3LinearForCausalLM on prefill (see
         # weight_stream_policy); None keeps the activation AG/RS path.
-        self._shared_weight_stream: Optional[SharedWeightStream] = None
+        self._shared_weight_stream: Optional[
+            Union[SharedWeightStream, PcclSharedWeightStream]
+        ] = None
         self._shared_weight_slot: Optional[int] = None
+        # Router GEMM may already use alt_stream. Fork CE independently, then
+        # join only when the shared MLP needs its input or MegaMoE must start.
+        self._shared_ag_stream = (
+            torch.cuda.Stream() if self._shared_ep_ce_ag and self._shared_experts_side_comm else None
+        )
         self._shared_weight_stream_min_rows = (
             envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM_MIN_ROWS.get()
         )
@@ -1274,15 +1291,6 @@ class KimiK3MoE(nn.Module):
             for linear in linears
         )
 
-    def prefetch_shared_weights(self, *, num_rows: int) -> None:
-        """Queue this layer's staging copy ahead of its attention block. Only
-        a hint: _forward_unfused re-decides the path and acquires itself."""
-        if (
-            self._shared_weight_stream is not None
-            and num_rows >= self._shared_weight_stream_min_rows
-        ):
-            self._shared_weight_stream.prefetch(self._shared_weight_slot)
-
     def _gather_shared_expert_inputs(self, hidden_states: torch.Tensor) -> torch.Tensor:
         gathered_hidden_states = self._alloc_shared_gather_output(hidden_states)
         return self._gather_shared_expert_inputs_into(
@@ -1299,6 +1307,17 @@ class KimiK3MoE(nn.Module):
         group = self._shared_experts_tp_group
         assert group is not None
         shape = (hidden_states.shape[0] * group.world_size, *hidden_states.shape[1:])
+        if self._shared_ep_ce_ag:
+            from sglang.srt.layers.communication.k3_shared_ce_ag import (
+                shared_ce_gather_output,
+            )
+
+            return shared_ce_gather_output(
+                hidden_states,
+                group,
+                rows=shape[0],
+                capturing=torch.cuda.is_current_stream_capturing(),
+            )
         if self._shared_experts_side_comm:
             return hidden_states.new_empty(shape)
         # The attention DP buffer spans the entire attention-TP replica.
@@ -1311,8 +1330,11 @@ class KimiK3MoE(nn.Module):
     ) -> torch.Tensor:
         group = self._shared_experts_tp_group
         assert group is not None
-        with self._shared_experts_pynccl():
-            group.all_gather_into_tensor(gathered_hidden_states, hidden_states)
+        if self._shared_ep_ce_ag:
+            group.all_gather_into_tensor_ce(gathered_hidden_states, hidden_states)
+        else:
+            with self._shared_experts_pynccl():
+                group.all_gather_into_tensor(gathered_hidden_states, hidden_states)
         return gathered_hidden_states
 
     def _reduce_scatter_shared_experts(
@@ -1416,8 +1438,7 @@ class KimiK3MoE(nn.Module):
         ):
             weight_stream = None
         if weight_stream is not None:
-            # No-op when the decoder layer already queued it ahead of attention
-            # (prefetch_shared_weights); otherwise the copy is exposed here.
+            # No-op if attention already queued this slot.
             weight_stream.prefetch(self._shared_weight_slot)
         # Nothing in this MoE block is record_stream'd (except the NPU
         # fine-grained path, which never uses symm mem). Under --enable-symm-mem
@@ -1452,6 +1473,15 @@ class KimiK3MoE(nn.Module):
                 )
                 shared_event = self.alt_stream.record_event()
 
+        def issue_activation_gather(stream):
+            nonlocal shared_input, shared_gather_event, shared_comm_buffers
+            gathered = self._alloc_shared_gather_output(hidden_states)
+            shared_comm_buffers = (gathered, torch.empty_like(hidden_states))
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                shared_input = self._gather_shared_expert_inputs_into(gathered, hidden_states)
+                shared_gather_event = stream.record_event()
+
         def issue_shared():
             nonlocal shared_input, shared_output, shared_event, shared_gather_event
             nonlocal shared_comm_buffers, shared_input_keepalive
@@ -1480,20 +1510,11 @@ class KimiK3MoE(nn.Module):
                     )
                     shared_event = self.alt_stream.record_event()
             elif self._shared_experts_side_comm:
-                # AG -> MLP on the side stream; RS follows in
-                # issue_shared_reduce_scatter once the routed experts are in.
-                # The current stream joins shared_event before these buffers
-                # (and the caller-owned hidden_states read by the AG) can be
-                # freed, so they need no record_stream.
-                gathered = self._alloc_shared_gather_output(hidden_states)
-                local_output = torch.empty_like(hidden_states)
-                shared_comm_buffers = (gathered, local_output)
-                self.alt_stream.wait_stream(torch.cuda.current_stream())
+                if shared_gather_event is None:
+                    issue_activation_gather(self.alt_stream)
+                else:
+                    self.alt_stream.wait_event(shared_gather_event)
                 with torch.cuda.stream(self.alt_stream):
-                    shared_input = self._gather_shared_expert_inputs_into(
-                        gathered, hidden_states
-                    )
-                    shared_gather_event = self.alt_stream.record_event()
                     shared_output = self.shared_experts(shared_input)
             elif self._sbo_shared_overlap:
                 current_stream = torch.cuda.current_stream()
@@ -1576,6 +1597,11 @@ class KimiK3MoE(nn.Module):
                 shared_output = self._reduce_scatter_shared_experts(
                     shared_output, hidden_states
                 )
+
+        # Post-attention RMSNorm has produced hidden_states. Only the activation
+        # fallback needs this gather; weight streaming already prefetched in attention.
+        if self._shared_ag_stream is not None and weight_stream is None and hidden_states.shape[0]:
+            issue_activation_gather(self._shared_ag_stream)
 
         # Give the NPU shared-expert branch a head start. At this point
         # hidden_states is the decoder layer's post-attention RMSNorm output.
@@ -2134,6 +2160,12 @@ class KimiK3MoE(nn.Module):
         return out.view(num_tokens, hidden_size)
 
 
+def _prefetch_shared_weights(attn, rows: int) -> None:
+    stream = attn._shared_weight_stream
+    if stream is not None and rows >= attn._shared_weight_min_attn_rows:
+        stream.prefetch(attn._shared_weight_slot)
+
+
 class KimiK3DeltaAttention(nn.Module):
     """KDA attention; optional full-rank gate."""
 
@@ -2449,6 +2481,7 @@ class KimiK3DeltaAttention(nn.Module):
         self._kda_hip_fused_decode_ready = False
         if sp_moe:
             _route_sp_o_proj_output(self.o_proj)
+        self._shared_weight_stream = None
 
     def forward_qkvbfg(self, hidden_states: torch.Tensor):
         qkv, _ = self.qkv_proj(hidden_states)
@@ -2842,6 +2875,10 @@ class KimiK3DeltaAttention(nn.Module):
         # gathered rank-major; the recurrence needs sequence order.
         gathered_rows = hidden_states.shape[0]
         hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+        # Match the padded shard that MoE sees after CP reduce-scatter.
+        cp_size = get_parallel().attn_cp_size if is_interleave_extend(forward_batch) else 1
+        _prefetch_shared_weights(self, gathered_rows // cp_size)
+
         defer_f_b = (
             self._kda_hip_fused_decode_ready and forward_batch.forward_mode.is_decode()
         )
@@ -3074,6 +3111,7 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             self.o_proj.forward = _gated_o_proj_forward
         if sp_moe:
             _route_sp_o_proj_output(self.o_proj)
+        self._shared_weight_stream = None
 
     @staticmethod
     def _split_kv_b_weight_loader(param, loaded_weight) -> None:
@@ -3128,9 +3166,16 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         if self.use_output_gate:
             self._gate_hidden_states = hidden_states
             self._fork_output_gate(hidden_states)
-        return super().forward(
-            positions, hidden_states, forward_batch, zero_allocator, **kwargs
+        state = self.forward_prepare(
+            positions=positions,
+            hidden_states=hidden_states,
+            forward_batch=forward_batch,
+            zero_allocator=zero_allocator,
+            **kwargs,
         )
+        # Wait until MLA prepare finishes its CP KV/indexer gathers before prefetching.
+        _prefetch_shared_weights(self, hidden_states.shape[0])
+        return self.forward_core(state)
 
 
 def _is_moe_layer(config: KimiLinearConfig, layer_idx: int) -> bool:
@@ -3433,16 +3478,6 @@ class KimiK3DecoderLayer(nn.Module):
             )
         return ()
 
-    def _prefetch_shared_weights(self, *, num_rows: int) -> None:
-        # Issued after the attention input's SP all-gather and before the
-        # attention compute, so the copy-engine weight pull shares NVLink with
-        # neither the SP collectives nor MegaMoE.
-        if not self._is_moe_layer:
-            return
-        if self._sp_moe:
-            num_rows //= get_parallel().attn_tp_size
-        self.mlp.prefetch_shared_weights(num_rows=num_rows)
-
     def _run_self_attn(
         self,
         hidden_states: torch.Tensor,
@@ -3460,8 +3495,6 @@ class KimiK3DecoderLayer(nn.Module):
             original_mode is not None and original_mode.is_idle()
         ):
             return hidden_states
-        self._prefetch_shared_weights(num_rows=hidden_states.shape[0])
-
         # MLA layers with q_lora_rank read their latent inputs from the
         # attention-TP context.
         from sglang.srt.layers.layer_boundary import (
@@ -4455,8 +4488,8 @@ class KimiK3LinearForCausalLM(nn.Module):
         CUDA graph capture; idempotent across post-load calls."""
         env = envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM
         disaggregation_mode = get_disagg().disaggregation_mode
-        # PPU streams only when asked: the CUDA IPC, copy-engine memcpy and
-        # graph-captured copies this needs are unverified there.
+        # PPU streams only when asked: its PCCL CE AllGather backend is
+        # unverified in graph-captured prefill.
         policy = weight_stream_policy(
             disaggregation_mode=disaggregation_mode,
             env_value=env.get() if env.is_set() else (False if _is_sail else None),
@@ -4468,13 +4501,14 @@ class KimiK3LinearForCausalLM(nn.Module):
                     "decode shared-expert TP all-gathers the activations."
                 )
             return
-        moes = [
-            layer.mlp
+        moe_layers = [
+            layer
             for layer in self.model.layers
             if not isinstance(layer, PPMissingLayer)
             and isinstance(layer.mlp, KimiK3MoE)
             and layer.mlp.shared_experts is not None
         ]
+        moes = [layer.mlp for layer in moe_layers]
         if not moes or moes[0]._shared_weight_stream is not None:
             return
         # Every rank of the subgroup sees the same layers and server args, so
@@ -4499,15 +4533,32 @@ class KimiK3LinearForCausalLM(nn.Module):
                 "subgroup spans nodes; prefill keeps the activation AG/RS."
             )
             return
-        stream = SharedWeightStream(
-            mlps=[moe.shared_experts for moe in moes],
-            cpu_group=group.cpu_group,
-            rank=group.rank_in_group,
-            world_size=group.world_size,
+        mlps = [moe.shared_experts for moe in moes]
+        # PPU is not a full mesh (two 4-card groups), so the IPC pulls from
+        # every peer become PCCL CE AllGathers routed over its topology.
+        stream = (
+            PcclSharedWeightStream(mlps=mlps, group=group)
+            if _is_sail
+            else SharedWeightStream(
+                mlps=mlps,
+                cpu_group=group.cpu_group,
+                rank=group.rank_in_group,
+                world_size=group.world_size,
+            )
         )
-        for slot, moe in enumerate(moes):
+        for slot, layer in enumerate(moe_layers):
+            moe = layer.mlp
             moe._shared_weight_stream = stream
             moe._shared_weight_slot = slot
+
+            # Attention sees gathered rows; the MoE threshold counts local rows.
+            sp_size = get_parallel().attn_tp_size if layer._sp_moe else 1
+            attn = layer.self_attn
+            attn._shared_weight_slot = slot
+            attn._shared_weight_min_attn_rows = (
+                moe._shared_weight_stream_min_rows * sp_size
+            )
+            attn._shared_weight_stream = stream
 
 
 class KimiK3ForConditionalGeneration(nn.Module):

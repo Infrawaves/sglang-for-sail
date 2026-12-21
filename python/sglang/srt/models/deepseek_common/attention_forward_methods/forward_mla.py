@@ -380,8 +380,18 @@ class DeepseekMLAForwardMixin:
             if self.use_dsa and is_interleave_extend(forward_batch)
             else None
         )
+        fuse_fp8_q = (
+            self.current_attention_backend == "dsa"
+            and get_exec().kernel.dsa_prefill_backend == "flashmla_sparse_quantized"
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not self.is_dcp_mla_decode_phase(forward_batch)
+            and not (_SGLANG_EXPERIMENTAL_LORA_OPTI or is_kv_b_lora_active(self))
+            and self.w_kc is not None
+            and self.w_kc.dtype == torch.bfloat16
+        )
         fuse_bmm_attention = (
-            self.q_lora_rank is not None
+            not fuse_fp8_q
+            and self.q_lora_rank is not None
             and self._can_fuse_bmm_into_attention(forward_batch)
             and (cp_overlap is None or cp_overlap.can_fuse_bmm)
         )
@@ -640,10 +650,8 @@ class DeepseekMLAForwardMixin:
             # The composite split op fills q_nope_out_buf and attention reads
             # this transposed alias directly.
             q_nope_out = fusion_plan.q_nope_out_view
-        elif born_q_backend is not None:
-            # Born-fp8 q: skip the bf16 absorbed bmm entirely; the fused
-            # bmm+concat+cast kernel (launched after rope below) writes the
-            # fp8 q directly into the q8kv8 backend buffer.
+        elif fuse_fp8_q or born_q_backend is not None:
+            # Defer the absorbed BMM until the RoPE columns are ready.
             q_nope_out = None
         else:
             kv_b_lora = kv_b_lora_correction(self)
@@ -731,7 +739,22 @@ class DeepseekMLAForwardMixin:
         ):
             q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
 
-        if born_q_backend is not None:
+        if fuse_fp8_q:
+            q_nope_out = q_nope.new_empty(
+                (*q_nope.shape[:2], self.kv_lora_rank + self.qk_rope_head_dim),
+                dtype=torch.float8_e4m3fn,
+            )
+            absorbed_bmm_concat_cast_q_fp8(
+                q_nope_out,
+                q_nope,
+                self.w_kc,
+                q_pe,
+                self.num_local_heads,
+                block_m=64,
+                num_warps=4,
+            )
+            q_pe = None  # Pass the packed FP8 Q directly to attention.
+        elif born_q_backend is not None:
             # Born-fp8 q (SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q): one fused
             # kernel replaces bmm -> bf16 q_nope_out ->
             # concat_and_cast_q_fp8_pad.  q_nope is the pre-absorb bf16 view

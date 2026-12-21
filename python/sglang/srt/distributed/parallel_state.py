@@ -1367,6 +1367,18 @@ class GroupCoordinator:
             return envs.SGLANG_USE_1STAGE_ALLREDUCE.get()
         return envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
 
+    def all_gather_into_tensor_ce(
+        self, output_tensor: torch.Tensor, input_tensor: torch.Tensor
+    ) -> None:
+        """Gather into a registered symmetric buffer using the copy engine."""
+        comm = self.pynccl_comm
+        if comm is None or not comm.available:
+            raise RuntimeError("CE AllGather requires an available PyNCCL communicator")
+
+        # PyNCCL silently skips the collective when disabled (e.g. during eager prefill).
+        with comm.change_state(enable=True):
+            comm.all_gather_ce(output_tensor, input_tensor.contiguous())
+
     def all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
         if _is_cpu:
             # TODO: add optimized all_gather_into_tensor kernel for cpu
@@ -2665,8 +2677,9 @@ def initialize_model_parallel(
             the KV cache across GPUs within each tensor-parallel group during
             decoding. Must be a divisor of `tp_size` and is currently only
             supported on the AMD HIP platform.
-        shared_experts_tp_size: optional shared-expert TP width. Must divide
-            attention TP; subgroups never cross attention replicas.
+        shared_experts_tp_size: optional shared-expert TP width. May span
+            interleave prefill CP within one attention replica; the validated
+            width divides attention TP x CP and never crosses DP or PP.
 
     Let's say we have a total of 8 GPUs denoted by g0 ... g7 and we
     use 2 GPUs to parallelize the model tensor, and 4 GPUs to parallelize
@@ -2939,8 +2952,9 @@ def initialize_model_parallel(
         else:
             # TP-SP needs its own communicator even for full shared TP:
             # shared AG/RS run on alt while routed AG/RS run on main.
-            # Attention TP groups are contiguous, and the requested width
-            # divides each one. These groups also stay inside their PP stage.
+            # Rank layout is [PP, attention DP, CP, attention TP]. The
+            # validated width divides attention TP x CP, so contiguous groups
+            # may span interleave PCP but never cross DP replicas or PP stages.
             shared_size = shared_experts_tensor_parallel_size
             shared_group_ranks = [
                 list(range(start, start + shared_size))

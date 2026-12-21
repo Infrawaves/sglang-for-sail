@@ -8,6 +8,8 @@ from sglang.srt.layers.communication.k3_shared_weight_stream import (
     WEIGHT_STREAM_AUTO,
     WEIGHT_STREAM_OFF,
     WEIGHT_STREAM_ON,
+    rank_major_act,
+    rank_major_slot_views,
     slot_copy_plan,
     weight_stream_policy,
 )
@@ -78,6 +80,65 @@ class TestSharedWeightStreamPlan(CustomTestCase):
                     sources = [op.src_rank for op in plan]
                     self.assertEqual(sources[-2:], [rank, rank])
                     self.assertNotIn(rank, sources[:-2])
+
+
+def _gated_silu(x):
+    d = x.shape[-1] // 2
+    return torch.nn.functional.silu(x[..., :d]) * x[..., d:]
+
+
+class TestRankMajorLayout(CustomTestCase):
+    """PPU backend: AllGathered rank-major shards feed the full-width MLP
+    directly, and the same pool keeps serving the TP activation path."""
+
+    def test_gathered_and_sharded_mlps_match_tp1(self):
+        hidden, full, layers, rows = 8, 12, 3, 5
+        for world in (2, 4):
+            shard = full // world
+            gate_ups = [torch.randn(2 * full, hidden, dtype=torch.float64) for _ in range(layers)]
+            downs = [torch.randn(hidden, full, dtype=torch.float64) for _ in range(layers)]
+            pools = []
+            for rank in range(world):
+                cols = slice(rank * shard, (rank + 1) * shard)
+                pool = torch.full((3 * shard * hidden * layers,), float("nan"), dtype=torch.float64)
+                for slot in range(layers):
+                    gate_up, down_t = rank_major_slot_views(
+                        pool, slot=slot, shard=shard, hidden=hidden
+                    )
+                    # MergedColumnParallel [gate_r; up_r], RowParallel down_r.
+                    gate_up.copy_(
+                        torch.cat(
+                            [gate_ups[slot][:full][cols], gate_ups[slot][full:][cols]]
+                        )
+                    )
+                    down_t.copy_(downs[slot][:, cols].t())
+                pools.append(pool)
+            x = torch.randn(rows, hidden, dtype=torch.float64)
+            for slot in range(layers):
+                with self.subTest(world=world, slot=slot):
+                    want = _gated_silu(x @ gate_ups[slot].t()) @ downs[slot].t()
+                    views = [
+                        rank_major_slot_views(p, slot=slot, shard=shard, hidden=hidden)
+                        for p in pools
+                    ]
+                    # AllGather output = rank-major concatenation.
+                    staged_gate_up = torch.cat([v[0] for v in views])
+                    staged_down = torch.cat([v[1] for v in views]).t()
+                    act = rank_major_act(
+                        x @ staged_gate_up.t(), _gated_silu, world_size=world
+                    )
+                    torch.testing.assert_close(act @ staged_down.t(), want)
+                    # Activation path: per-rank partials (down param is the
+                    # transposed view) summed by the reduce-scatter.
+                    partial = sum(
+                        _gated_silu(x @ gate_up.t()) @ down_t.t().t()
+                        for gate_up, down_t in views
+                    )
+                    torch.testing.assert_close(partial, want)
+
+    def test_empty_rows(self):
+        out = rank_major_act(torch.empty(0, 16), _gated_silu, world_size=4)
+        self.assertEqual(out.shape, (0, 8))
 
 
 class TestWeightStreamPolicy(CustomTestCase):
