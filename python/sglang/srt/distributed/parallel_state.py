@@ -58,6 +58,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.platforms.device_mixin import _DEVICE_TO_DISTRIBUTED_BACKEND
 from sglang.srt.runtime_context import (
     derive_parallel_widths,
+    get_disagg,
     get_flags,
     get_global_dwdp_manager,
     get_parallel,
@@ -2259,6 +2260,16 @@ def get_attn_tp_group() -> GroupCoordinator:
     return get_parallel().attn_tp_group
 
 
+def use_pccl_shared_weight_stream() -> bool:
+    # Weight prefetch runs on a copy stream and cannot share attention's
+    # communicator, which may not even have a PyNCCL handle.
+    return (
+        is_sail()
+        and envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM.get()
+        and get_disagg().disaggregation_mode != "decode"
+    )
+
+
 def get_shared_experts_tp_group() -> GroupCoordinator:
     return get_parallel().shared_experts_tp_group
 
@@ -2665,8 +2676,9 @@ def initialize_model_parallel(
             the KV cache across GPUs within each tensor-parallel group during
             decoding. Must be a divisor of `tp_size` and is currently only
             supported on the AMD HIP platform.
-        shared_experts_tp_size: optional shared-expert TP width. Must divide
-            attention TP; subgroups never cross attention replicas.
+        shared_experts_tp_size: optional shared-expert TP width. May span
+            interleave prefill CP within one attention replica; the validated
+            width divides attention TP x CP and never crosses DP or PP.
 
     Let's say we have a total of 8 GPUs denoted by g0 ... g7 and we
     use 2 GPUs to parallelize the model tensor, and 4 GPUs to parallelize
@@ -2713,6 +2725,14 @@ def initialize_model_parallel(
     decode_context_parallel_size = parallel.attn_dcp_size
     shared_experts_tensor_parallel_size = parallel.shared_experts_tp_size
     tp_sp = envs.SGLANG_K3_TP_SP.get()
+    pccl_weight_stream = use_pccl_shared_weight_stream()
+    if (
+        pccl_weight_stream
+        and shared_experts_tensor_parallel_size is None
+        and parallel.enable_shared_experts_attn_tp
+        and parallel.attn_tp_size > 1
+    ):
+        shared_experts_tensor_parallel_size = parallel.attn_tp_size
     cp_shared_overlap = parallel.enable_cp_tp_group_sharing and is_sail()
     if cp_shared_overlap and shared_experts_tensor_parallel_size is None:
         shared_experts_tensor_parallel_size = tensor_model_parallel_size
@@ -2933,14 +2953,15 @@ def initialize_model_parallel(
         and shared_experts_tensor_parallel_size > 1
     ):
         if shared_experts_tensor_parallel_size == attn_tp_size and not (
-            tp_sp or cp_shared_overlap
+            tp_sp or cp_shared_overlap or pccl_weight_stream
         ):
             _SHARED_EXPERTS_TP = _ATTN_TP
         else:
             # TP-SP needs its own communicator even for full shared TP:
             # shared AG/RS run on alt while routed AG/RS run on main.
-            # Attention TP groups are contiguous, and the requested width
-            # divides each one. These groups also stay inside their PP stage.
+            # Rank layout is [PP, attention DP, CP, attention TP]. The
+            # validated width divides attention TP x CP, so contiguous groups
+            # may span interleave PCP but never cross DP replicas or PP stages.
             shared_size = shared_experts_tensor_parallel_size
             shared_group_ranks = [
                 list(range(start, start + shared_size))

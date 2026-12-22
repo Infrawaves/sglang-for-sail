@@ -246,10 +246,11 @@ class Parallel(msgspec.Struct):
     shared_experts_tp_size: A[
         Optional[int],
         Arg(
-            help="Shared-expert TP size for Kimi-K3. With an expert-parallel all-to-all "
-            "backend, must divide attention TP size; with TP-SP, must be 1 or full TP. Overrides "
+            help="Shared-expert TP size for Kimi-K3 with an expert-parallel all-to-all "
+            "backend. Must divide attention TP size, or attention TP x CP size "
+            "with interleave prefill CP; never crosses attention DP replicas. Overrides "
             "--enable-shared-experts-attn-tp when set; 1 replicates the weights. "
-            "Defaults to full TP with TP-SP.",
+            "With TP-SP, must be 1 or full TP (default).",
             resolvable=True,
         ),
     ] = None
