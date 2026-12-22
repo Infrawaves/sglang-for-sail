@@ -267,15 +267,18 @@ class DeepseekMLAForwardMixin:
         self: DeepseekV2AttentionMLA,
         q: torch.Tensor,
         q_nope: torch.Tensor,
+        fuse_fp8_q: bool,
     ) -> MlaBmmFusionPlan:
-        q_nope_out_buf = q.new_empty(
-            (
-                self.num_local_heads,
-                q.shape[0],
-                self.kv_lora_rank,
+        if fuse_fp8_q:
+            q_nope_out_buf = q_nope_out_view = q_nope.new_empty(
+                (*q_nope.shape[:2], self.kv_lora_rank + self.qk_rope_head_dim),
+                dtype=torch.float8_e4m3fn,
             )
-        )
-        q_nope_out_view = q_nope_out_buf.transpose(0, 1)
+        else:
+            q_nope_out_buf = q.new_empty(
+                (self.num_local_heads, q.shape[0], self.kv_lora_rank)
+            )
+            q_nope_out_view = q_nope_out_buf.transpose(0, 1)
         attn_output_buf = q.new_empty(
             (
                 q.shape[0],
@@ -379,6 +382,15 @@ class DeepseekMLAForwardMixin:
             DSAInterleaveCPIndexerOverlap(self, forward_batch)
             if self.use_dsa and is_interleave_extend(forward_batch)
             else None
+        )
+        fuse_fp8_q = (
+            self.current_attention_backend == "dsa"
+            and get_exec().kernel.dsa_prefill_backend == "flashmla_sparse_quantized"
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not self.is_dcp_mla_decode_phase(forward_batch)
+            and not (_SGLANG_EXPERIMENTAL_LORA_OPTI or is_kv_b_lora_active(self))
+            and self.w_kc is not None
+            and self.w_kc.dtype == torch.bfloat16
         )
         fuse_bmm_attention = (
             self.q_lora_rank is not None
@@ -527,7 +539,9 @@ class DeepseekMLAForwardMixin:
                 # and the composite bmm+attention split op are adjacent in FX.
                 if fuse_bmm_attention:
                     q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
-                    fusion_plan = self._make_mla_bmm_fusion_plan(q, q_nope)
+                    fusion_plan = self._make_mla_bmm_fusion_plan(
+                        q, q_nope, fuse_fp8_q=fuse_fp8_q
+                    )
 
                 # Q8KV8 q-prep/indexer overlap (opt-in): the born-fp8 q-prep
                 # chain (split -> rope -> fused absorbed-bmm+cast, ~173us)
@@ -638,9 +652,9 @@ class DeepseekMLAForwardMixin:
             )
         elif fusion_plan is not None:
             # The composite split op fills q_nope_out_buf and attention reads
-            # this transposed alias directly.
+            # this transposed alias (BF16) or the packed buffer (FP8) directly.
             q_nope_out = fusion_plan.q_nope_out_view
-        elif born_q_backend is not None:
+        elif fuse_fp8_q or born_q_backend is not None:
             # Born-fp8 q: skip the bf16 absorbed bmm entirely; the fused
             # bmm+concat+cast kernel (launched after rope below) writes the
             # fp8 q directly into the q8kv8 backend buffer.
@@ -731,7 +745,22 @@ class DeepseekMLAForwardMixin:
         ):
             q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
 
-        if born_q_backend is not None:
+        if fuse_fp8_q and fusion_plan is None:
+            q_nope_out = q_nope.new_empty(
+                (*q_nope.shape[:2], self.kv_lora_rank + self.qk_rope_head_dim),
+                dtype=torch.float8_e4m3fn,
+            )
+            absorbed_bmm_concat_cast_q_fp8(
+                q_nope_out,
+                q_nope,
+                self.w_kc,
+                q_pe,
+                self.num_local_heads,
+                block_m=64,
+                num_warps=4,
+            )
+            q_pe = None
+        elif born_q_backend is not None:
             # Born-fp8 q (SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q): one fused
             # kernel replaces bmm -> bf16 q_nope_out ->
             # concat_and_cast_q_fp8_pad.  q_nope is the pre-absorb bf16 view
@@ -1171,7 +1200,19 @@ class DeepseekMLAForwardMixin:
         llama_4_scaling: Optional[torch.Tensor] = None,
         topk_indices: Optional[torch.Tensor] = None,
     ) -> None:
-        torch.bmm(q_nope_t, w_kc, out=q_nope_out_buf)
+        if q_nope_out_buf.dtype == torch.float8_e4m3fn:
+            absorbed_bmm_concat_cast_q_fp8(
+                q_nope_out_buf,
+                q_nope_t.transpose(0, 1),
+                w_kc,
+                q_pe,
+                self.num_local_heads,
+                block_m=64,
+                num_warps=4,
+            )
+            q_pe = None
+        else:
+            torch.bmm(q_nope_t, w_kc, out=q_nope_out_buf)
         self.attn_mqa._eager_attention.run_eager(
             q_nope_out_view,
             k_nope,
