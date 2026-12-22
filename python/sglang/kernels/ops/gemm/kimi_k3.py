@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_npu, is_sail
 
 if TYPE_CHECKING:
     import torch
 
 _is_npu = is_npu()
+_is_sail = is_sail()
 
 # (n, k) -> the largest num_tokens where the tiny GEMM still beats cuBLAS.
 # Doubles as the compile-time max_m: one kernel is built per m up to it.
@@ -31,4 +32,12 @@ def kimi_k3_tiny_gemm(
     max_num_tokens = _K3_TINY_GEMM_MAX_TOKENS.get((n, k))
     if not _is_npu and max_num_tokens is not None and 0 < m <= max_num_tokens:
         return tiny_gemm_bf16(x, w, max_m=max_num_tokens)
+    if _is_sail:
+        from sglang.srt.layers.quantization.unquant import (
+            _ppu_bf16_dense_linear,
+            should_use_ppu_bf16_dense,
+        )
+
+        if should_use_ppu_bf16_dense(x, w):
+            return _ppu_bf16_dense_linear(x, w)
     return torch.nn.functional.linear(x, w)

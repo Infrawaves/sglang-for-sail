@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 import torch
 import torch.nn.functional as F
 
+import sglang.kernels.ops.gemm.ppu_bf16_gemm_config as ppu_bf16_config
 import sglang.srt.layers.deep_gemm_wrapper.compile_utils as compile_utils
 import sglang.srt.layers.quantization.unquant as unquant
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -266,6 +267,237 @@ class TestPpuBf16DenseWarmupExecutor(CustomTestCase):
             executor.execute(m=9)  # only m > max_m is skipped
 
         self.assertEqual(deep_gemm.bf16_gemm_nt.call_count, 2)
+
+
+class TestPpuBf16DenseConfigLookup(CustomTestCase):
+    def setUp(self):
+        ppu_bf16_config.get_ppu_bf16_dense_dispatch_table.cache_clear()
+
+    def tearDown(self):
+        ppu_bf16_config.get_ppu_bf16_dense_dispatch_table.cache_clear()
+
+    def test_m890p_floor_bucketing_and_min_m_cutoff(self):
+        # Any M below min_m (2048) stays on native torch.mm/F.linear.
+        for m in (1, 16, 1024, 2047):
+            with self.subTest(m=m):
+                self.assertFalse(
+                    ppu_bf16_config.use_ppu_deepgemm_bf16(
+                        m, 6288, 7168, device_name="ZW-M890P"
+                    )
+                )
+
+        # kda_qkvgbfa (6288, 7168): DeepGEMM faster for all measured M >= 2048.
+        for m in (2048, 2100, 4096, 8192, 16384, 32768):
+            with self.subTest(shape="kda_qkvgbfa", m=m):
+                self.assertTrue(
+                    ppu_bf16_config.use_ppu_deepgemm_bf16(
+                        m, 6288, 7168, device_name="ZW-M890P"
+                    )
+                )
+
+        # shared_gate_up_tp1 (12288, 7168): torch at 2048, deepgemm from 4096+.
+        self.assertFalse(
+            ppu_bf16_config.use_ppu_deepgemm_bf16(
+                2048, 12288, 7168, device_name="ZW-M890P"
+            )
+        )
+        self.assertFalse(
+            ppu_bf16_config.use_ppu_deepgemm_bf16(
+                2100, 12288, 7168, device_name="ZW-M890P"
+            )
+        )
+        self.assertFalse(
+            ppu_bf16_config.use_ppu_deepgemm_bf16(
+                4095, 12288, 7168, device_name="ZW-M890P"
+            )
+        )
+        self.assertTrue(
+            ppu_bf16_config.use_ppu_deepgemm_bf16(
+                4096, 12288, 7168, device_name="ZW-M890P"
+            )
+        )
+        self.assertTrue(
+            ppu_bf16_config.use_ppu_deepgemm_bf16(
+                20000, 12288, 7168, device_name="ZW-M890P"
+            )
+        )
+
+        # latent_down (3584, 7168): deepgemm at 2048/4096/16384, torch at 8192.
+        self.assertTrue(
+            ppu_bf16_config.use_ppu_deepgemm_bf16(
+                6000, 3584, 7168, device_name="ZW-M890P"
+            )
+        )
+        self.assertFalse(
+            ppu_bf16_config.use_ppu_deepgemm_bf16(
+                8192, 3584, 7168, device_name="ZW-M890P"
+            )
+        )
+        self.assertFalse(
+            ppu_bf16_config.use_ppu_deepgemm_bf16(
+                12000, 3584, 7168, device_name="ZW-M890P"
+            )
+        )
+        self.assertTrue(
+            ppu_bf16_config.use_ppu_deepgemm_bf16(
+                16384, 3584, 7168, device_name="ZW-M890P"
+            )
+        )
+
+        # kda_o (7168, 1536) stays on torch across all buckets.
+        for m in (2048, 4096, 8192, 16384):
+            self.assertFalse(
+                ppu_bf16_config.use_ppu_deepgemm_bf16(
+                    m, 7168, 1536, device_name="ZW-M890P"
+                )
+            )
+
+    def test_unlisted_shape_and_unknown_device_default_to_torch(self):
+        self.assertFalse(
+            ppu_bf16_config.use_ppu_deepgemm_bf16(
+                4096, 9999, 7168, device_name="ZW-M890P"
+            )
+        )
+        self.assertFalse(
+            ppu_bf16_config.use_ppu_deepgemm_bf16(
+                4096, 6288, 7168, device_name="UNKNOWN_DEVICE"
+            )
+        )
+
+    def test_dispatch_table_is_loaded_once_and_cached(self):
+        with patch.object(
+            ppu_bf16_config.json, "load", wraps=ppu_bf16_config.json.load
+        ) as json_load:
+            self.assertTrue(
+                ppu_bf16_config.use_ppu_deepgemm_bf16(
+                    2100, 6288, 7168, device_name="ZW-M890P"
+                )
+            )
+            self.assertFalse(
+                ppu_bf16_config.use_ppu_deepgemm_bf16(
+                    8192, 3584, 7168, device_name="ZW-M890P"
+                )
+            )
+            self.assertTrue(
+                ppu_bf16_config.use_ppu_deepgemm_bf16(
+                    16384, 8448, 7168, device_name="ZW-M890P"
+                )
+            )
+        self.assertEqual(json_load.call_count, 1)
+
+    def test_skips_lookup_under_torch_compile(self):
+        with patch.object(torch.compiler, "is_compiling", return_value=True):
+            self.assertFalse(
+                ppu_bf16_config.use_ppu_deepgemm_bf16(
+                    4096, 6288, 7168, device_name="ZW-M890P"
+                )
+            )
+
+
+class TestPpuBf16DenseArchAndRouting(CustomTestCase):
+    def setUp(self):
+        self._saved_stats = dict(unquant._PPU_BF16_DENSE_STATS)
+        self._saved_arch = unquant._PPU_BF16_DENSE_ARCH_ALLOWED
+        unquant._PPU_BF16_DENSE_STATS.update(hit=0, fallback=0, error=0)
+        unquant._PPU_BF16_DENSE_ARCH_ALLOWED = None
+
+    def tearDown(self):
+        unquant._PPU_BF16_DENSE_STATS.update(self._saved_stats)
+        unquant._PPU_BF16_DENSE_ARCH_ALLOWED = self._saved_arch
+
+    def test_arch_gate_allows_only_kimi_k3_family(self):
+        for arch, expected in (
+            ("KimiK3ForConditionalGeneration", True),
+            ("KimiK31ForConditionalGeneration", True),
+            ("KimiK3LinearForCausalLM", True),
+            ("DeepseekV3ForCausalLM", False),
+            ("Qwen3MoeForCausalLM", False),
+        ):
+            with self.subTest(arch=arch):
+                unquant._PPU_BF16_DENSE_ARCH_ALLOWED = None
+                fake_model_cfg = SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=[arch])
+                )
+                with patch.object(
+                    unquant, "process_model_config", return_value=fake_model_cfg
+                ) as get_cfg:
+                    self.assertIs(unquant._is_ppu_bf16_dense_arch_allowed(), expected)
+                    # Second call hits the cached boolean.
+                    self.assertIs(unquant._is_ppu_bf16_dense_arch_allowed(), expected)
+                self.assertEqual(get_cfg.call_count, 1)
+
+    def test_should_use_ppu_bf16_dense_respects_arch_and_config_table(self):
+        x = _bf16(2100, 64)
+        w = _bf16(32, 64)
+        kernel = Mock(side_effect=lambda lhs, rhs, out: out.fill_(2.0))
+
+        # Non-K3 architecture skips routing completely without bumping fallback.
+        with (
+            patch.object(unquant, "_ppu_bf16_dense_enabled", return_value=True),
+            patch.object(unquant, "_is_ppu_bf16_dense_arch_allowed", return_value=False),
+        ):
+            self.assertFalse(unquant.should_use_ppu_bf16_dense(x, w))
+        self.assertEqual(unquant._PPU_BF16_DENSE_STATS["fallback"], 0)
+
+        # K3 architecture + table selects torch -> returns False and counts fallback.
+        with (
+            patch.object(unquant, "_ppu_bf16_dense_enabled", return_value=True),
+            patch.object(unquant, "_is_ppu_bf16_dense_arch_allowed", return_value=True),
+            patch.object(unquant, "use_ppu_deepgemm_bf16", return_value=False),
+        ):
+            self.assertFalse(unquant.should_use_ppu_bf16_dense(x, w))
+        self.assertEqual(unquant._PPU_BF16_DENSE_STATS["fallback"], 1)
+
+        # K3 architecture + table selects deepgemm -> runs kernel into out.
+        out_buf = _bf16(2100, 32)
+        with (
+            patch.object(unquant, "_ppu_bf16_dense_enabled", return_value=True),
+            patch.object(unquant, "_is_ppu_bf16_dense_arch_allowed", return_value=True),
+            patch.object(unquant, "use_ppu_deepgemm_bf16", return_value=True),
+            patch.object(unquant, "_ppu_gemm_nt_bf16", kernel),
+        ):
+            self.assertTrue(unquant.should_use_ppu_bf16_dense(x, w, out=out_buf))
+            result = unquant._ppu_bf16_dense_linear(x, w, out=out_buf)
+        self.assertIs(result, out_buf)
+        self.assertTrue(torch.all(result == 2.0))
+        kernel.assert_called_once()
+        self.assertEqual(unquant._PPU_BF16_DENSE_STATS["hit"], 1)
+
+    def test_caller_out_kernel_error_falls_back_in_place(self):
+        x = torch.randn(4, 64, dtype=torch.bfloat16)
+        weight = torch.randn(32, 64, dtype=torch.bfloat16)
+        out = torch.empty(4, 32, dtype=torch.bfloat16)
+
+        with (
+            patch.object(
+                unquant, "_ppu_gemm_nt_bf16", side_effect=RuntimeError("boom")
+            ),
+            self.assertLogs(unquant.logger, level="WARNING"),
+        ):
+            result = unquant._ppu_bf16_dense_linear(x, weight, out=out)
+
+        self.assertIs(result, out)
+        self.assertTrue(torch.equal(out, torch.mm(x, weight.t())))
+        self.assertEqual(unquant._PPU_BF16_DENSE_STATS["error"], 1)
+
+    def test_kimi_k3_tiny_gemm_routes_large_m_through_ppu_bf16_dense(self):
+        import sglang.kernels.ops.gemm.kimi_k3 as kimi_k3_gemm
+
+        x = _bf16(2048, 64)
+        w = _bf16(32, 64)
+        expected = torch.ones((2048, 32), dtype=torch.bfloat16)
+
+        with (
+            patch.object(kimi_k3_gemm, "_is_sail", True),
+            patch.object(unquant, "should_use_ppu_bf16_dense", return_value=True),
+            patch.object(
+                unquant, "_ppu_bf16_dense_linear", return_value=expected
+            ) as run_ppu,
+        ):
+            out = kimi_k3_gemm.kimi_k3_tiny_gemm(x, w)
+
+        run_ppu.assert_called_once_with(x, w)
+        self.assertIs(out, expected)
 
 
 if __name__ == "__main__":

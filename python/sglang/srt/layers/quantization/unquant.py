@@ -11,6 +11,10 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.ops.gemm.ppu_bf16_gemm_config import (
+    get_ppu_bf16_dense_dispatch_table,
+    use_ppu_deepgemm_bf16,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
@@ -37,6 +41,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_lora,
     get_platform,
+    process_model_config,
 )
 from sglang.srt.utils import (
     cpu_has_amx_support,
@@ -117,6 +122,27 @@ _PPU_BF16_DENSE_MIN_SM = 80
 # Cached at import (same pattern as deep_gemm_wrapper.compile_utils) so the
 # per-layer hot path does not re-query the device capability.
 _PPU_BF16_DENSE_DEVICE_SM = get_device_sm() if _is_ppu else 0
+# Cached model-architecture gate: currently restricted to Kimi-K3 / K3.1.
+# None means unresolved (lazily populated on first check or during
+# initialize_bf16_gemm_config).
+_PPU_BF16_DENSE_ARCH_ALLOWED: Optional[bool] = None
+
+
+def _is_ppu_bf16_dense_arch_allowed() -> bool:
+    """Whether the active model architecture may use the PPU DeepGEMM BF16 route."""
+    global _PPU_BF16_DENSE_ARCH_ALLOWED
+    if _PPU_BF16_DENSE_ARCH_ALLOWED is not None:
+        return _PPU_BF16_DENSE_ARCH_ALLOWED
+    try:
+        hf_config = process_model_config().hf_config
+    except Exception:  # noqa: BLE001
+        return False
+    # Lazy import to avoid circular import between model_config and quantization.
+    # Note: only Support Kimi_k3 model now.
+    from sglang.srt.configs.model_config import is_kimi_k3
+
+    _PPU_BF16_DENSE_ARCH_ALLOWED = is_kimi_k3(hf_config)
+    return _PPU_BF16_DENSE_ARCH_ALLOWED
 
 
 def _ppu_bf16_dense_enabled() -> bool:
@@ -189,20 +215,30 @@ def _ppu_gemm_nt_bf16(A: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> None
 _PPU_BF16_DENSE_STATS = {"hit": 0, "fallback": 0, "error": 0}
 
 
-def _ppu_bf16_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def _ppu_bf16_dense_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     # `bias` is deliberately not accepted: the gate only routes bias-free
     # layers so the GEMM result is the final result.
     x_shapes = x.shape
     m = x.numel() // x_shapes[-1]
     if m == 0:
+        if out is not None:
+            return out
         return torch.empty(
             (*x_shapes[:-1], weight.shape[0]),
             dtype=torch.bfloat16,
             device=x.device,
         )
-    out = torch.empty((m, weight.shape[0]), dtype=torch.bfloat16, device=x.device)
+    gemm_out = (
+        out.view(m, weight.shape[0])
+        if out is not None
+        else torch.empty((m, weight.shape[0]), dtype=torch.bfloat16, device=x.device)
+    )
     try:
-        _ppu_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
+        _ppu_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, gemm_out)
     except Exception as exc:  # noqa: BLE001
         # Never take the server down on an opt-in path: count it, log once with
         # the failing shape, and serve this layer from acblas instead.
@@ -224,10 +260,17 @@ def _ppu_bf16_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
         # the log line above, so dropping the traceback loses nothing. Rebinding
         # to None rather than `del` keeps the following success-path reference
         # analysable.
-        out = None
+        gemm_out = None
         exc.with_traceback(None)
         exc.__cause__ = None
         exc.__context__ = None
+        if out is not None:
+            torch.mm(
+                x.view(-1, x_shapes[-1]),
+                weight.t(),
+                out=out.view(m, weight.shape[0]),
+            )
+            return out
         return F.linear(x, weight)
     _PPU_BF16_DENSE_STATS["hit"] += 1
     # SAIL-DG-BF16-HIT is the kernel-hit evidence marker used by the 810E
@@ -240,7 +283,39 @@ def _ppu_bf16_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
             weight.shape[0],
             weight.shape[1],
         )
-    return out.view(*x_shapes[:-1], -1)
+    return out if out is not None else gemm_out.view(*x_shapes[:-1], -1)
+
+
+def should_use_ppu_bf16_dense(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+) -> bool:
+    """Return whether ``(x, weight, bias, out)`` should route to
+    ``deep_gemm.bf16_gemm_nt`` based on the PPU switch, model architecture,
+    tensor layout, and per-device JSON dispatch table.
+    """
+    if not (_ppu_bf16_dense_enabled() and _is_ppu_bf16_dense_arch_allowed()):
+        return False
+    if not _is_k_major_bf16_dense(x, weight, bias):
+        _PPU_BF16_DENSE_STATS["fallback"] += 1
+        return False
+    m = x.numel() // x.shape[-1]
+    n, k = weight.shape
+    if out is not None and (
+        out.dtype != torch.bfloat16
+        or out.device != x.device
+        or not out.is_contiguous()
+        or out.numel() != m * n
+        or out.shape[-1] != n
+    ):
+        _PPU_BF16_DENSE_STATS["fallback"] += 1
+        return False
+    if not use_ppu_deepgemm_bf16(m, n, k):
+        _PPU_BF16_DENSE_STATS["fallback"] += 1
+        return False
+    return True
 
 
 class Bf16GemmBackend(Enum):
@@ -510,6 +585,13 @@ def initialize_bf16_gemm_config() -> None:
 
     _BF16_GEMM_BACKEND = backend
 
+    # Reset and resolve the PPU BF16 dense GEMM architecture gate and warm the
+    # per-device dispatch table once per process when enabled.
+    global _PPU_BF16_DENSE_ARCH_ALLOWED
+    _PPU_BF16_DENSE_ARCH_ALLOWED = None
+    if _ppu_bf16_dense_enabled() and _is_ppu_bf16_dense_arch_allowed():
+        get_ppu_bf16_dense_dispatch_table()
+
 
 def _bf16_gemm_dispatch_fake(
     x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
@@ -747,12 +829,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
-        # PPU: route K-major BF16 dense GEMM to DeepGEMM only when the switch
-        # is explicitly enabled; everything else keeps the acblas path below.
-        if _ppu_bf16_dense_enabled():
-            if _is_k_major_bf16_dense(x, layer.weight, bias):
-                return _ppu_bf16_dense_linear(x, layer.weight)
-            _PPU_BF16_DENSE_STATS["fallback"] += 1
+        # PPU: route K-major BF16 dense GEMM to DeepGEMM only when the switch,
+        # model architecture, and per-device dispatch table select it;
+        # everything else keeps the acblas path below.
+        if should_use_ppu_bf16_dense(x, layer.weight, bias):
+            return _ppu_bf16_dense_linear(x, layer.weight)
 
         return F.linear(x, layer.weight, bias)
 
@@ -828,6 +909,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 f"linear output has shape {output.shape}, expected "
                 f"{(x.shape[0], layer.weight.shape[0])}"
             )
+        if should_use_ppu_bf16_dense(x, layer.weight, bias, out=output):
+            return _ppu_bf16_dense_linear(x, layer.weight, out=output)
         torch.mm(x, layer.weight.t(), out=output)
         if bias is not None:
             output.add_(bias)
