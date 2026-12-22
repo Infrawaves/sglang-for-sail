@@ -224,7 +224,8 @@ class DeepseekMLAForwardMixin:
             return False
         if getattr(self, "learnable_sink_param", None) is not None:
             return False
-        # FP8 weights use a different BMM; packed FP8 Q still uses BF16 weights.
+        # The isolated 1-kernel graph is the bf16 fallback BMM. The fp8 and
+        # DeepGEMM branches already use different fused paths.
         if self.w_kc.dtype == torch.float8_e4m3fn:
             return False
         if self.current_attention_backend not in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
