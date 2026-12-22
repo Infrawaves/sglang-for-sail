@@ -14,3 +14,11 @@ Where:
 - `K`: Input dimension (number of columns in activation matrix)
 - `DEVICE_NAME`: GPU device name with spaces replaced by underscores (e.g., `NVIDIA_H100_80GB_HBM3`)
 - `BLOCK_N`, `BLOCK_K`: Block quantization granularity (typically `[128,128]`)
+
+## PPU BF16 Dense GEMM Dispatch Tables
+
+Per-device routing tables for `SGLANG_SAIL_DEEPGEMM_DENSE_BF16` follow:
+```
+device_name={DEVICE_NAME},dtype=bf16_dense.json
+```
+Each file contains a global `min_m` threshold and a `shapes` map keyed by `"N,K"` to `M -> "deepgemm" | "torch"`. At runtime, `M` is floored to the largest configured bucket `<= M`; values below `min_m` or unlisted shapes keep native `F.linear` / `torch.mm`.

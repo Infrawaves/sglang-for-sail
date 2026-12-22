@@ -1,0 +1,125 @@
+{
+    "min_m": 2048,
+    "shapes": {
+        "32,7168": {
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
+        },
+        "128,7168": {
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
+        },
+        "144,7168": {
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
+        },
+        "160,7168": {
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
+        },
+        "1536,128": {
+            "2048": "torch",
+            "4096": "torch",
+            "8192": "torch",
+            "16384": "torch"
+        },
+        "1536,7168": {
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
+        },
+        "2112,7168": {
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "torch",
+            "16384": "torch"
+        },
+        "2304,1536": {
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "torch",
+            "16384": "torch"
+        },
+        "3072,512": {
+            "2048": "deepgemm",
+            "4096": "torch",
+            "8192": "torch",
+            "16384": "torch"
+        },
+        "3584,7168": {
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "torch",
+            "16384": "deepgemm"
+        },
+        "4096,1536": {
+            "2048": "torch",
+            "4096": "torch",
+            "8192": "torch",
+            "16384": "torch"
+        },
+        "6144,7168": {
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
+        },
+        "6288,7168": {
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
+        },
+        "7168,768": {
+            "2048": "torch",
+            "4096": "torch",
+            "8192": "torch",
+            "16384": "torch"
+        },
+        "7168,1536": {
+            "2048": "torch",
+            "4096": "torch",
+            "8192": "torch",
+            "16384": "torch"
+        },
+        "7168,3584": {
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
+        },
+        "7168,4224": {
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
+        },
+        "7168,6144": {
+            "2048": "deepgemm",
+            "4096": "torch",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
+        },
+        "8448,7168": {
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
+        },
+        "12288,7168": {
+            "2048": "torch",
+            "4096": "deepgemm",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
+        }
+    }
+}

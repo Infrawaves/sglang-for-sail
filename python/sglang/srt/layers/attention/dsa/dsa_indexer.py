@@ -110,6 +110,7 @@ _FUSED_FP8_WRITER_LOGGED = False
 _enable_logits_nan_check = envs.SGLANG_BF16_TOPK_DEBUG.get()
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_sail = is_sail()
 
 # Every per-call decline in _gfx950_fused_decode falls through to the standard
 # path, which is silent by construction. Without a trace, a config that turns
@@ -824,6 +825,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         with torch.cuda.stream(self.alt_stream):
             if x.shape[0] <= _MERGED_K_GATE_MAX_M:
                 kw = tiny_gemm_bf16(x, self._wk_gate_weight, max_m=_MERGED_K_GATE_MAX_M)
+            elif _is_sail:
+                from sglang.srt.layers.quantization.unquant import (
+                    _ppu_bf16_dense_linear,
+                    should_use_ppu_bf16_dense,
+                )
+
+                if should_use_ppu_bf16_dense(x, self._wk_gate_weight):
+                    kw = _ppu_bf16_dense_linear(x, self._wk_gate_weight)
+                else:
+                    kw = torch.mm(x, self._wk_gate_weight.t())
             else:
                 kw = torch.mm(x, self._wk_gate_weight.t())
             key, gate = self._split_k_weights(kw)
@@ -848,6 +859,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             x = x[2]
         if _is_cuda:
             if self.bf16_head_gate:
+                if _is_sail:
+                    from sglang.srt.layers.quantization.unquant import (
+                        _ppu_bf16_dense_linear,
+                        should_use_ppu_bf16_dense,
+                    )
+
+                    if should_use_ppu_bf16_dense(x, self.weights_proj.weight):
+                        return _ppu_bf16_dense_linear(x, self.weights_proj.weight)
                 return torch.mm(x, self.weights_proj.weight.t())
             return torch.mm(x, self.weights_proj.weight.t(), out_dtype=torch.float32)
 

@@ -263,6 +263,15 @@ def _k3_bf16_gemm(
                 if out is None:
                     return cutedsl_bf16_gemm(x, weight)
                 return cutedsl_bf16_gemm_out(x, weight, out)
+
+        if _is_sail and (out is None or out.dtype == torch.bfloat16):
+            from sglang.srt.layers.quantization.unquant import (
+                _ppu_bf16_dense_linear,
+                should_use_ppu_bf16_dense,
+            )
+
+            if should_use_ppu_bf16_dense(x, weight, out=out):
+                return _ppu_bf16_dense_linear(x, weight, out=out)
     if out is None:
         return torch.nn.functional.linear(x, weight)
     if out.dtype != x.dtype:
