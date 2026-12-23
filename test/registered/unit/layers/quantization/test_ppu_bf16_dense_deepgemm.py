@@ -295,62 +295,31 @@ class TestPpuBf16DenseConfigLookup(CustomTestCase):
                     )
                 )
 
-        # shared_gate_up_tp1 (12288, 7168): torch at 2048, deepgemm from 4096+.
-        self.assertFalse(
-            ppu_bf16_config.use_ppu_deepgemm_bf16(
-                2048, 12288, 7168, device_name="ZW-M890P"
-            )
-        )
-        self.assertFalse(
-            ppu_bf16_config.use_ppu_deepgemm_bf16(
-                2100, 12288, 7168, device_name="ZW-M890P"
-            )
-        )
-        self.assertFalse(
-            ppu_bf16_config.use_ppu_deepgemm_bf16(
-                4095, 12288, 7168, device_name="ZW-M890P"
-            )
-        )
-        self.assertTrue(
-            ppu_bf16_config.use_ppu_deepgemm_bf16(
-                4096, 12288, 7168, device_name="ZW-M890P"
-            )
-        )
-        self.assertTrue(
-            ppu_bf16_config.use_ppu_deepgemm_bf16(
-                20000, 12288, 7168, device_name="ZW-M890P"
-            )
-        )
-
-        # latent_down (3584, 7168): deepgemm at 2048/4096/16384, torch at 8192.
-        self.assertTrue(
-            ppu_bf16_config.use_ppu_deepgemm_bf16(
-                6000, 3584, 7168, device_name="ZW-M890P"
-            )
-        )
-        self.assertFalse(
-            ppu_bf16_config.use_ppu_deepgemm_bf16(
-                8192, 3584, 7168, device_name="ZW-M890P"
-            )
-        )
-        self.assertFalse(
-            ppu_bf16_config.use_ppu_deepgemm_bf16(
-                12000, 3584, 7168, device_name="ZW-M890P"
-            )
-        )
-        self.assertTrue(
-            ppu_bf16_config.use_ppu_deepgemm_bf16(
-                16384, 3584, 7168, device_name="ZW-M890P"
-            )
-        )
-
-        # kda_o (7168, 1536) stays on torch across all buckets.
-        for m in (2048, 4096, 8192, 16384):
-            self.assertFalse(
-                ppu_bf16_config.use_ppu_deepgemm_bf16(
-                    m, 7168, 1536, device_name="ZW-M890P"
+        # mla_qkv_a uses torch only in the half-open bucket [8192, 16384).
+        for m, use_dg in (
+            (8191, True),
+            (8192, False),
+            (12000, False),
+            (16383, False),
+            (16384, True),
+            (20000, True),
+        ):
+            with self.subTest(shape="mla_qkv_a", m=m):
+                self.assertEqual(
+                    ppu_bf16_config.use_ppu_deepgemm_bf16(
+                        m, 2112, 7168, device_name="ZW-M890P"
+                    ),
+                    use_dg,
                 )
-            )
+
+        # kda_f_b stays on torch across all buckets.
+        for m in (2048, 4096, 8192, 16384):
+            with self.subTest(shape="kda_f_b", m=m):
+                self.assertFalse(
+                    ppu_bf16_config.use_ppu_deepgemm_bf16(
+                        m, 1536, 128, device_name="ZW-M890P"
+                    )
+                )
 
     def test_unlisted_shape_and_unknown_device_default_to_torch(self):
         self.assertFalse(
@@ -375,12 +344,12 @@ class TestPpuBf16DenseConfigLookup(CustomTestCase):
             )
             self.assertFalse(
                 ppu_bf16_config.use_ppu_deepgemm_bf16(
-                    8192, 3584, 7168, device_name="ZW-M890P"
+                    8192, 2112, 7168, device_name="ZW-M890P"
                 )
             )
             self.assertTrue(
                 ppu_bf16_config.use_ppu_deepgemm_bf16(
-                    16384, 8448, 7168, device_name="ZW-M890P"
+                    8192, 7168, 1536, device_name="ZW-M890P"
                 )
             )
         self.assertEqual(json_load.call_count, 1)

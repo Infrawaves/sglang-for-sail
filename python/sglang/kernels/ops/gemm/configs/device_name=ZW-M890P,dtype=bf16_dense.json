@@ -41,31 +41,31 @@
             "2048": "deepgemm",
             "4096": "deepgemm",
             "8192": "torch",
-            "16384": "torch"
+            "16384": "deepgemm"
         },
         "2304,1536": {
             "2048": "deepgemm",
             "4096": "deepgemm",
-            "8192": "torch",
-            "16384": "torch"
+            "8192": "deepgemm",
+            "16384": "deepgemm"
         },
         "3072,512": {
             "2048": "deepgemm",
-            "4096": "torch",
-            "8192": "torch",
-            "16384": "torch"
+            "4096": "deepgemm",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
         },
         "3584,7168": {
             "2048": "deepgemm",
             "4096": "deepgemm",
-            "8192": "torch",
+            "8192": "deepgemm",
             "16384": "deepgemm"
         },
         "4096,1536": {
-            "2048": "torch",
-            "4096": "torch",
-            "8192": "torch",
-            "16384": "torch"
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
         },
         "6144,7168": {
             "2048": "deepgemm",
@@ -80,16 +80,16 @@
             "16384": "deepgemm"
         },
         "7168,768": {
-            "2048": "torch",
-            "4096": "torch",
-            "8192": "torch",
-            "16384": "torch"
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
         },
         "7168,1536": {
-            "2048": "torch",
-            "4096": "torch",
-            "8192": "torch",
-            "16384": "torch"
+            "2048": "deepgemm",
+            "4096": "deepgemm",
+            "8192": "deepgemm",
+            "16384": "deepgemm"
         },
         "7168,3584": {
             "2048": "deepgemm",
@@ -105,7 +105,7 @@
         },
         "7168,6144": {
             "2048": "deepgemm",
-            "4096": "torch",
+            "4096": "deepgemm",
             "8192": "deepgemm",
             "16384": "deepgemm"
         },
@@ -116,7 +116,7 @@
             "16384": "deepgemm"
         },
         "12288,7168": {
-            "2048": "torch",
+            "2048": "deepgemm",
             "4096": "deepgemm",
             "8192": "deepgemm",
             "16384": "deepgemm"
