@@ -1088,6 +1088,46 @@ def grouped_gemm_nt_f4f4bf16_fused(
         )
 
 
+def _run_fp4_situ_fc1(lhs, rhs, out, out_scale, topk_ids):
+    # Also called by the JIT warmup executor. Alignment must select a tile
+    # compatible with the packed epilogue, including on small decode batches.
+    config, m_rows, offsets, sorted_ids, blocks, inv_perm, expert_ids = (
+        deep_gemm.moe_align_block_size(
+            lhs[0], rhs[0], topk_ids,
+            enable_act_and_quant_fusing=True, activation_type="situ_w13",
+        )
+    )
+    deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_fused(
+        lhs,
+        rhs,
+        out,
+        m_rows,
+        offsets,
+        sorted_ids,
+        blocks,
+        config,
+        out_scale=out_scale,
+        activation_type="situ_w13",
+        situ_beta=4.0,
+        situ_linear_beta=25.0,
+    )
+    return m_rows, inv_perm, expert_ids
+
+
+def grouped_gemm_nt_f4f4fp4_situ_fused(lhs, rhs, out, out_scale, topk_ids):
+    m, k = lhs[0].shape
+    num_groups, n, _ = rhs[0].shape
+    with compile_utils.deep_gemm_execution_hook(
+        m,
+        n,
+        k,
+        num_groups,
+        compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_F4F4FP4_SITU_FUSED,
+        top_k=topk_ids.shape[1],
+    ):
+        return _run_fp4_situ_fc1(lhs, rhs, out, out_scale, topk_ids)
+
+
 def moe_align_block_size(
     A: torch.Tensor,
     B: torch.Tensor,
