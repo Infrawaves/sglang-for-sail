@@ -1088,33 +1088,64 @@ def grouped_gemm_nt_f4f4bf16_fused(
         )
 
 
-def _run_fp4_situ_fc1(lhs, rhs, out, out_scale, topk_ids):
-    # Also called by the JIT warmup executor. Alignment must select a tile
-    # compatible with the packed epilogue, including on small decode batches.
+def fp4_situ_outputs(A, B, topk_ids):
+    rows = topk_ids.numel()
+    # Two gate/up columns per activation, two FP4 values per byte. The next
+    # NoPad GEMM expects pairs of E8M0 scales packed in M-major uint16.
+    width = B.shape[1] // 4
+    out = A.new_empty((rows, width), dtype=torch.uint8)
+    scale = A.new_empty(((width + 31) // 32, rows), dtype=torch.uint16).t()
+    return out, scale
+
+
+def _run_fp4_situ_fc1(lhs, rhs, topk_ids, *, warmup_outputs=None):
+    # Use the ordinary gather-GEMM heuristic. Its BM also defines the route
+    # table, so the selected config and all metadata must travel together.
     config, m_rows, offsets, sorted_ids, blocks, inv_perm, expert_ids = (
-        deep_gemm.moe_align_block_size(
-            lhs[0], rhs[0], topk_ids,
-            enable_act_and_quant_fusing=True, activation_type="situ_w13",
+        deep_gemm.moe_align_block_size(lhs[0], rhs[0], topk_ids)
+    )
+    _, _, bn, _, _, wn, _ = config
+    if bn in (128, 256) and wn == 64:
+        out, out_scale = (
+            warmup_outputs
+            if warmup_outputs is not None
+            else fp4_situ_outputs(lhs[0], rhs[0], topk_ids)
         )
-    )
-    deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_fused(
-        lhs,
-        rhs,
-        out,
-        m_rows,
-        offsets,
-        sorted_ids,
-        blocks,
-        config,
-        out_scale=out_scale,
-        activation_type="situ_w13",
-        situ_beta=4.0,
-        situ_linear_beta=25.0,
-    )
-    return m_rows, inv_perm, expert_ids
+        deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_fused(
+            lhs,
+            rhs,
+            out,
+            m_rows,
+            offsets,
+            sorted_ids,
+            blocks,
+            config,
+            out_scale=out_scale,
+            activation_type="situ_w13",
+            situ_beta=4.0,
+            situ_linear_beta=25.0,
+        )
+    else:
+        fc1 = lhs[0].new_empty(
+            (topk_ids.numel(), rhs[0].shape[1]), dtype=torch.bfloat16
+        )
+        deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_fused(
+            lhs, rhs, fc1, m_rows, offsets, sorted_ids, blocks, config
+        )
+        # DeepGEMM precompile only needs the selected GEMM. In compile-only
+        # mode it has not written the BF16 buffer.
+        if warmup_outputs is not None:
+            return
+
+        from sglang.kernels.ops.activation.kimi_k3_situ_and_mul import situ_and_mul
+        from sglang.srt.layers.quantization.ppu_mxfp4_utils import downcast_to_mxfp4
+
+        activated = situ_and_mul(fc1, None, 4.0, 25.0, packed_w13=True)
+        out, out_scale = downcast_to_mxfp4(activated, axis=1)
+    return out, out_scale, m_rows, inv_perm, expert_ids
 
 
-def grouped_gemm_nt_f4f4fp4_situ_fused(lhs, rhs, out, out_scale, topk_ids):
+def grouped_gemm_nt_f4f4fp4_situ_fused(lhs, rhs, topk_ids):
     m, k = lhs[0].shape
     num_groups, n, _ = rhs[0].shape
     with compile_utils.deep_gemm_execution_hook(
@@ -1125,7 +1156,7 @@ def grouped_gemm_nt_f4f4fp4_situ_fused(lhs, rhs, out, out_scale, topk_ids):
         compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_F4F4FP4_SITU_FUSED,
         top_k=topk_ids.shape[1],
     ):
-        return _run_fp4_situ_fc1(lhs, rhs, out, out_scale, topk_ids)
+        return _run_fp4_situ_fc1(lhs, rhs, topk_ids)
 
 
 def moe_align_block_size(

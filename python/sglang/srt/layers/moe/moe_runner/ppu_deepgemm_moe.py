@@ -446,18 +446,8 @@ def grouped_gemm_nt_f4f4bf16_fused(
     return m_rows, inv_perm, expert_ids
 
 
-def _fp4_situ_outputs(A, B, topk_ids):
-    rows = topk_ids.numel()
-    # Two gate/up columns per activation, two FP4 values per byte. The next
-    # NoPad GEMM expects pairs of E8M0 scales packed in M-major uint16.
-    width = B.shape[1] // 4
-    out = A.new_empty((rows, width), dtype=torch.uint8)
-    scale = A.new_empty(((width + 31) // 32, rows), dtype=torch.uint16).t()
-    return out, scale
-
-
 def _grouped_gemm_nt_f4f4fp4_situ_fused_fake(A, As, B, Bs, topk_ids):
-    out, scale = _fp4_situ_outputs(A, B, topk_ids)
+    out, scale = deep_gemm_wrapper.fp4_situ_outputs(A, B, topk_ids)
     metadata = grouped_gemm_nt_f4f4bf16_fused_fake(A, As, B, Bs, out, topk_ids)
     return out, scale, *metadata
 
@@ -470,13 +460,10 @@ def grouped_gemm_nt_f4f4fp4_situ_fused(
     Bs: torch.Tensor,
     topk_ids: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    # Keep both allocations inside the op: DeepGEMM sets the scale strides
-    # in-place. No input metadata may be changed under torch.compile.
-    out, scale = _fp4_situ_outputs(A, B, topk_ids)
-    metadata = deep_gemm_wrapper.grouped_gemm_nt_f4f4fp4_situ_fused(
-        (A, As), (B, Bs), out, scale, topk_ids
+    # Keep both branches and their temporary buffers inside the custom op.
+    return deep_gemm_wrapper.grouped_gemm_nt_f4f4fp4_situ_fused(
+        (A, As), (B, Bs), topk_ids
     )
-    return out, scale, *metadata
 
 
 def grouped_gemm_nt_f8f4bf16_fused_fake(
@@ -796,8 +783,8 @@ def deep_moe_impl_fused(
         w2_scale = w2_scale.unsqueeze(-1) if w2_scale.ndim != w2.ndim else w2_scale
 
     # Hybrid fused path: requires DeepGemm commit 53ea8ff (refactor fused MoE API)
-    # The interleaved W13 layout is fixed at load time for all M, including
-    # decode and CUDA graph capture. Never send it to an unfused SiTU path.
+    # Both FC1 paths consume packed W13. The standalone SiTU in the
+    # custom op accounts for its pair order before quantization.
     use_fused_path = fuse_fp4_situ_quant or envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.get()
     if fuse_fp4_situ_quant and num_tokens == 0:
         return

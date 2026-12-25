@@ -470,7 +470,8 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
             # K is packed bytes. One E8M0 pair per 32 packed bytes.
             routes = max_m * executor_kwargs["top_k"]
             size = (max_m + num_groups * n) * (k + 2 * ceil_div(k, 32))
-            size += routes * (n // 4 + 2 * ceil_div(n, 128) + 4)
+            # Include the BF16 FC1 temporary for a non-register selection.
+            size += routes * (n // 4 + 2 * ceil_div(n, 128) + 4 + 2 * n)
             # Conservative bound on padded alignment metadata/workspace.
             return (size + (routes + num_groups * 256) * 32 + num_groups * 16) / _GB
         if kernel_type in (
@@ -1801,9 +1802,8 @@ class _GroupedFusedWarmupExecutor_fp4_situ(_BaseWarmupExecutor):
         _run_fp4_situ_fc1(
             (self.lhs_q[:m], self.lhs_s[:m]),
             (self.rhs_q, self.rhs_s),
-            self.out[:rows],
-            self.out_scale[:rows],
             self.topk_ids[:m],
+            warmup_outputs=(self.out[:rows], self.out_scale[:rows]),
         )
 
 

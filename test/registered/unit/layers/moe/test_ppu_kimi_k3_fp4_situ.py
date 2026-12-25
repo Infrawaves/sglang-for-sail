@@ -166,7 +166,18 @@ def test_disabled_jit_rejected_before_interleaving(stack):
 
 
 @pytest.mark.parametrize("m,prequantized", [(1, False), (3, True)])
-def test_interleaved_fc1_feeds_nopad_in_decode_and_prefill(stack, m, prequantized):
+@pytest.mark.parametrize(
+    "config,register",
+    [
+        ((39, 16, 64, 128, 16, 32, 3), False),
+        ((39, 32, 128, 128, 32, 32, 2), False),
+        ((39, 32, 128, 128, 32, 64, 2), True),
+        ((39, 256, 256, 128, 64, 64, 3), True),
+    ],
+)
+def test_interleaved_fc1_feeds_nopad_in_decode_and_prefill(
+    stack, m, prequantized, config, register
+):
     method, layer, dg, _ = stack
     method.process_weights_after_loading(layer)
     method.process_weights_after_loading(layer)
@@ -178,7 +189,13 @@ def test_interleaved_fc1_feeds_nopad_in_decode_and_prefill(stack, m, prequantize
     ids = torch.tensor([[0, 1]], dtype=torch.int32).repeat(m, 1)
     routes = torch.arange(2 * m, dtype=torch.int32)
     rows = torch.tensor([m, m], dtype=torch.int32)
-    dg.moe_align_block_size.return_value = ((), rows, None, None, None, routes, routes)
+    metadata = (rows, object(), object(), object())
+    dg.moe_align_block_size.return_value = (config, *metadata, routes, routes)
+    activation = torch.empty((2 * m, 128), dtype=torch.bfloat16)
+    packed = (
+        torch.empty((2 * m, 64), dtype=torch.uint8),
+        torch.empty((2, 2 * m), dtype=torch.uint16).t(),
+    )
     submit = Mock()
     dispatch = ppu.StandardDispatchOutput(
         q if prequantized else x,
@@ -203,8 +220,12 @@ def test_interleaved_fc1_feeds_nopad_in_decode_and_prefill(stack, m, prequantize
         ) as hook,
         patch(
             "sglang.srt.layers.quantization.ppu_mxfp4_utils.downcast_to_mxfp4",
-            return_value=(q, scale),
+            side_effect=lambda x, axis, **kw: packed if x is activation else (q, scale),
         ) as quant,
+        patch(
+            "sglang.kernels.ops.activation.kimi_k3_situ_and_mul.situ_and_mul",
+            return_value=activation,
+        ) as packed_situ,
         patch.object(ppu, "situ_and_mul") as situ,
         patch.object(ppu, "grouped_gemm_nt_f4f4bf16_nopad") as fc2,
         patch.object(
@@ -214,20 +235,29 @@ def test_interleaved_fc1_feeds_nopad_in_decode_and_prefill(stack, m, prequantize
         patch.object(ppu, "ep_gather") as gather,
     ):
         result = method.apply(layer, dispatch)
-    assert quant.call_count == int(not prequantized)
+    assert quant.call_count == int(not prequantized) + int(not register)
     situ.assert_not_called()
     assert hook.call_args.kwargs["top_k"] == 2
-    assert (
-        dg.moe_align_block_size.call_args.kwargs["enable_act_and_quant_fusing"] is True
-    )
-    assert dg.moe_align_block_size.call_args.kwargs["activation_type"] == "situ_w13"
+    dg.moe_align_block_size.assert_called_once_with(q, layer.w13_weight, ids)
+    dg.m_grouped_gemm_fp4_fp4_bf16_nt_fused.assert_called_once()
     launch = dg.m_grouped_gemm_fp4_fp4_bf16_nt_fused.call_args
     assert launch.args[0][0] is q and launch.args[0][1] is scale
-    assert launch.kwargs["activation_type"] == "situ_w13"
-    assert (launch.kwargs["situ_beta"], launch.kwargs["situ_linear_beta"]) == (
-        4.0,
-        25.0,
-    )
+    assert launch.args[3:7] == metadata and launch.args[7] is config
+    if register:
+        packed_situ.assert_not_called()
+        assert launch.kwargs["activation_type"] == "situ_w13"
+        assert (launch.kwargs["situ_beta"], launch.kwargs["situ_linear_beta"]) == (
+            4.0,
+            25.0,
+        )
+        expected = launch.args[2], launch.kwargs["out_scale"]
+    else:
+        assert not launch.kwargs
+        bf16 = launch.args[2]
+        assert bf16.dtype == torch.bfloat16 and bf16.shape == (2 * m, 256)
+        packed_situ.assert_called_once_with(bf16, None, 4.0, 25.0, packed_w13=True)
+        quant.assert_called_with(activation, axis=1)
+        expected = packed
     if prequantized:
         fc2.assert_not_called()
         out, sf = fc2_overlap.call_args.args[0]
@@ -238,7 +268,7 @@ def test_interleaved_fc1_feeds_nopad_in_decode_and_prefill(stack, m, prequantize
         fc2_overlap.assert_not_called()
         out, sf = fc2.call_args.args[:2]
         assert fc2.call_args.args[-1] is rows
-    assert out is launch.args[2] and sf is launch.kwargs["out_scale"]
+    assert out is expected[0] and sf is expected[1]
     assert out.dtype == torch.uint8 and out.shape == (2 * m, 64)
     assert (
         sf.dtype == torch.uint16
@@ -254,7 +284,12 @@ def test_situ_warmup_and_fake_shapes(stack):
     kind = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_F4F4FP4_SITU_FUSED
     kwargs = dict(max_m=3, n=256, k=32, num_groups=2, top_k=2)
     assert compile_utils._BaseWarmupExecutor.get_memory_requirement(kind, **kwargs) > 0
-    dg.moe_align_block_size.return_value = ((), None, None, None, None, None, None)
+    large = (39, 256, 256, 128, 64, 64, 3)
+    small = (39, 16, 64, 128, 16, 32, 3)
+    dg.moe_align_block_size.side_effect = [
+        (large, None, None, None, None, None, None),
+        (small, None, None, None, None, None, None),
+    ]
     empty, randint = torch.empty, torch.randint
 
     def on_cpu(fn):
@@ -270,11 +305,15 @@ def test_situ_warmup_and_fake_shapes(stack):
     ):
         executor = compile_utils._BaseWarmupExecutor.create(kind, **kwargs)
     executor.execute(3)
-    assert dg.moe_align_block_size.call_args.kwargs["activation_type"] == "situ_w13"
+    assert not dg.moe_align_block_size.call_args.kwargs
     dg.m_grouped_gemm_fp4_fp4_bf16_nt_fused.assert_called_once()
     call = dg.m_grouped_gemm_fp4_fp4_bf16_nt_fused.call_args
     assert call.kwargs["activation_type"] == "situ_w13"
     assert call.args[2].shape == (6, 64) and call.kwargs["out_scale"].shape == (6, 2)
+    executor.execute(1)
+    call = dg.m_grouped_gemm_fp4_fp4_bf16_nt_fused.call_args
+    assert not call.kwargs and call.args[-1] is small
+    assert call.args[2].dtype == torch.bfloat16 and call.args[2].shape == (2, 256)
     fake = ppu._grouped_gemm_nt_f4f4fp4_situ_fused_fake(
         executor.lhs_q,
         executor.lhs_s,

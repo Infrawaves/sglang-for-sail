@@ -80,11 +80,11 @@ struct SituAndMulParams {
   uint32_t stride_in_vecs;  // input row stride in vector units (2*D/vec if dense)
 };
 
-template <typename TIn, typename TOut, bool kHasLinearBeta, bool kUsePDL>
+template <typename TIn, typename TOut, bool kHasLinearBeta, bool kUsePDL, bool kPackedW13 = false>
 __global__ void situ_and_mul_kernel(const __grid_constant__ SituAndMulParams params) {
   using namespace device;
   constexpr auto kWidest = sizeof(TIn) > sizeof(TOut) ? sizeof(TIn) : sizeof(TOut);
-  constexpr auto kVecSize = kMaxVecBytes / kWidest;
+  constexpr auto kVecSize = kPackedW13 ? 1 : kMaxVecBytes / kWidest;
   using vec_t = AlignedVector<TIn, kVecSize>;
   using out_vec_t = AlignedVector<TOut, kVecSize>;
 
@@ -95,13 +95,26 @@ __global__ void situ_and_mul_kernel(const __grid_constant__ SituAndMulParams par
   if (token_id >= params.num_tokens) return;
 
   const auto offset = tid % num_vecs;
-  // Input rows may be strided (e.g. a slice of a wider fused-GEMM output);
-  // within a row: gate = [0..D-1], up = [D..2D-1].
-  const auto input_offset = static_cast<uint64_t>(token_id) * params.stride_in_vecs + offset;
+  const auto row = static_cast<uint64_t>(token_id) * params.stride_in_vecs;
   const auto output_offset = tid;
 
   PDLWaitPrimary<kUsePDL>();
 
+  if constexpr (kPackedW13) {
+    // One warp reads 32 adjacent gate/up pairs in [iteration, pair, lane]
+    // order. Map each logical output column to its pair before activation.
+    const auto col = offset % 32;
+    const auto pair = (offset - col) + (col % 8) * 4 + col / 8;
+    const auto gu = load_as<AlignedVector<TIn, 2>>(params.input, row / 2 + pair);
+    PDLTriggerSecondary<kUsePDL>();
+    static_cast<TOut*>(params.out)[tid] = cast<TOut>(kimi_k3::situ_activate<kHasLinearBeta>(
+        cast<fp32_t>(gu[0]), cast<fp32_t>(gu[1]), params.beta, params.inv_beta,
+        params.linear_beta, params.inv_linear_beta));
+    return;
+  }
+
+  // Ordinary strided rows contain two contiguous halves, gate then up.
+  const auto input_offset = row + offset;
   const auto gate = load_as<vec_t>(params.input, input_offset);
   const auto up = load_as<vec_t>(params.input, input_offset + num_vecs);
 
@@ -126,10 +139,10 @@ __global__ void situ_and_mul_kernel(const __grid_constant__ SituAndMulParams par
 
 // Host launcher
 
-template <typename TIn, typename TOut, bool kUsePDL>
+template <typename TIn, typename TOut, bool kUsePDL, bool kPackedW13 = false>
 struct SituAndMulKernel {
   static constexpr auto kWidest = sizeof(TIn) > sizeof(TOut) ? sizeof(TIn) : sizeof(TOut);
-  static constexpr auto kVecSize = device::kMaxVecBytes / kWidest;
+  static constexpr auto kVecSize = kPackedW13 ? 1 : device::kMaxVecBytes / kWidest;
   static constexpr auto kBlockSize = 256u;
 
   static void
@@ -162,6 +175,9 @@ struct SituAndMulKernel {
 
     if (num_tokens == 0) return;
     RuntimeCheck(hidden_size * 2 == D_in.unwrap(), "invalid activation dimension: D_out * 2 != D_in");
+    if constexpr (kPackedW13) {
+      RuntimeCheck(hidden_size % 32 == 0 && input.stride(0) % 2 == 0, "invalid packed W13 layout");
+    }
     RuntimeCheck(hidden_size % kVecSize == 0, "hidden size must be divisible by vector size");
     RuntimeCheck(input.stride(0) % kVecSize == 0, "input row stride must be divisible by vector size");
 
@@ -186,10 +202,10 @@ struct SituAndMulKernel {
 
     if (has_linear_beta) {
       LaunchKernel(num_blocks, kBlockSize, device)
-          .enable_pdl(kUsePDL)(situ_and_mul_kernel<TIn, TOut, true, kUsePDL>, params);
+          .enable_pdl(kUsePDL)(situ_and_mul_kernel<TIn, TOut, true, kUsePDL, kPackedW13>, params);
     } else {
       LaunchKernel(num_blocks, kBlockSize, device)
-          .enable_pdl(kUsePDL)(situ_and_mul_kernel<TIn, TOut, false, kUsePDL>, params);
+          .enable_pdl(kUsePDL)(situ_and_mul_kernel<TIn, TOut, false, kUsePDL, kPackedW13>, params);
     }
   }
 };
