@@ -50,6 +50,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.runtime_context import (
     get_exec,
     get_platform,
+    process_model_config,
 )
 from sglang.srt.utils import (
     cpu_has_amx_support,
@@ -1040,6 +1041,37 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer.register_parameter("w2_weight_bias", w2_weight_bias)
             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
 
+    def _can_fuse_fp4_situ_quant(self, layer) -> bool:
+        # W13 is shared by eager prefill, decode and graph capture. Decide its
+        # layout once, only for layers that always run the same fused function.
+        if not (
+            _is_sail
+            and envs.SGLANG_K3_FP4_FC1_FUSE_SITU_QUANT.get()
+            and envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.get()
+            and get_device_sm() == 89
+            and layer.moe_ep_size == 1
+            and get_moe_a2a_backend().is_none()
+            and self.runner.runner_backend.is_deep_gemm()
+            and self.runner.fused_func is not None
+            and not self.runner.lora_enabled
+            and not self.with_bias
+        ):
+            return False
+        config = layer.moe_runner_config
+        if not (
+            config.activation == "situ"
+            and config.is_gated
+            and not config.gate_up_interleaved
+            and (config.gemm1_alpha, config.gemm1_clamp_limit) == (4.0, 25.0)
+            and config.swiglu_limit is None
+            and layer.w13_weight.shape[1] % 64 == 0
+            and layer.w13_weight.shape[2] % 32 == 0
+        ):
+            return False
+        from sglang.srt.configs.model_config import is_kimi_k3
+
+        return is_kimi_k3(process_model_config().hf_config)
+
     def process_weights_after_loading(self, layer):
         if get_moe_a2a_backend().is_mori() and hasattr(layer, "dispatcher"):
             # Resolve MORI dtype overrides and build the EPv2 op before KV cache
@@ -1143,6 +1175,36 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 # before KV-cache sizing measures available device memory.
                 torch.cuda.empty_cache()
             layer._mxfp4_backend = "marlin"
+            return
+
+        if getattr(layer, "_ppu_fp4_situ_quant", False):
+            # Do not interleave an already prepared pair a second time.
+            return
+        if self._can_fuse_fp4_situ_quant(layer):
+            if not deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
+                raise RuntimeError(
+                    "SGLANG_K3_FP4_FC1_FUSE_SITU_QUANT requires an available "
+                    "DeepGEMM installation and SGLANG_ENABLE_JIT_DEEPGEMM=1."
+                )
+            import deep_gemm
+
+            # One packed layout for all M. DeepGEMM chooses the epilogue
+            # after moe_align has selected the actual tile for this batch.
+            if not hasattr(deep_gemm.PreprocessMode, "MXFP4_SITU_W13"):
+                raise RuntimeError("SiTU FC1 requires DeepGEMM with MXFP4_SITU_W13 support")
+            w13, w13_scale = deep_gemm.preprocess_weights_and_scales(
+                deep_gemm.PreprocessMode.MXFP4_SITU_W13,
+                True,
+                layer.w13_weight.data,
+                layer.w13_weight_scale.data,
+            )
+            w2_scale = deep_gemm.preprocess_mxfp4_scales(layer.w2_weight_scale.data)
+            layer.w13_weight.data = w13
+            layer.w13_weight_scale.data = w13_scale
+            layer.w2_weight_scale.data = w2_scale
+            layer._ppu_fp4_situ_quant = True
+            layer._mxfp4_backend = "deep_gemm"
+            torch.cuda.empty_cache()
             return
 
         if self.use_deep_gemm or self.use_mega_moe:
@@ -2184,7 +2246,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             )
             return self.runner.run(dispatch_output, quant_info)
 
-        if self.use_deep_gemm:
+        fuse_fp4_situ_quant = getattr(layer, "_ppu_fp4_situ_quant", False)
+        if fuse_fp4_situ_quant and (
+            self.runner.fused_func is None or self.runner.lora_enabled
+        ):
+            raise RuntimeError(
+                "Interleaved FP4 SiTU weights require the fused DeepGEMM runner."
+            )
+        if self.use_deep_gemm or fuse_fp4_situ_quant:
             # Handles standard AND deepep_ll/deepep_normal dispatch formats via
             # the runner's registered pre/post-permute functions. Must run
             # before the `.topk_output` unpack below: deepep dispatch outputs
@@ -2211,6 +2280,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     b13=layer.w13_weight_bias if self.with_bias else None,
                     b2=layer.w2_weight_bias if self.with_bias else None,
                     use_mxfp4=True,
+                    fuse_fp4_situ_quant=fuse_fp4_situ_quant,
                     w13_scale=layer.w13_weight_scale,
                     w2_scale=layer.w2_weight_scale,
                     block_shape=[0, 16],

@@ -2248,6 +2248,9 @@ class Envs:
     SGLANG_DCP_PUSH_COMBINE_MAX_ROWS = EnvInt(1024)
     # Eager-prefill sequence parallelism for Kimi-K3/K3.1 tensor-parallel MoE.
     SGLANG_K3_TP_SP = EnvBool(False)
+    # PPU W4A4, EP1: pack W13 once. Use the register epilogue when the
+    # selected tile supports it, otherwise run BF16 FC1, SiTU and downcast.
+    SGLANG_K3_FP4_FC1_FUSE_SITU_QUANT = EnvBool(False)
     SGLANG_K3_SHARED_EXPERTS_CE_AG = EnvBool(False)
     SGLANG_ENABLE_K3_SHARED_RS_AFTER_FC2_LAUNCH = EnvBool(True)
     # Keep K3's post-MoE residual stream token-sharded between consecutive

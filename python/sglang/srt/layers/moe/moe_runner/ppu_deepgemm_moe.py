@@ -446,6 +446,26 @@ def grouped_gemm_nt_f4f4bf16_fused(
     return m_rows, inv_perm, expert_ids
 
 
+def _grouped_gemm_nt_f4f4fp4_situ_fused_fake(A, As, B, Bs, topk_ids):
+    out, scale = deep_gemm_wrapper.fp4_situ_outputs(A, B, topk_ids)
+    metadata = grouped_gemm_nt_f4f4bf16_fused_fake(A, As, B, Bs, out, topk_ids)
+    return out, scale, *metadata
+
+
+@register_custom_op(fake_impl=_grouped_gemm_nt_f4f4fp4_situ_fused_fake)
+def grouped_gemm_nt_f4f4fp4_situ_fused(
+    A: torch.Tensor,
+    As: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Keep both branches and their temporary buffers inside the custom op.
+    return deep_gemm_wrapper.grouped_gemm_nt_f4f4fp4_situ_fused(
+        (A, As), (B, Bs), topk_ids
+    )
+
+
 def grouped_gemm_nt_f8f4bf16_fused_fake(
     A: torch.Tensor,
     As: torch.Tensor,
@@ -736,6 +756,7 @@ def deep_moe_impl_fused(
     w1_inv_scale: float = 1.0,
     w2_inv_scale: float = 1.0,
     pre_quant_input: Optional[Mxfp4RoutedInputPreQuant] = None,
+    fuse_fp4_situ_quant: bool = False,
 ):
     block_align = 1
 
@@ -762,7 +783,11 @@ def deep_moe_impl_fused(
         w2_scale = w2_scale.unsqueeze(-1) if w2_scale.ndim != w2.ndim else w2_scale
 
     # Hybrid fused path: requires DeepGemm commit 53ea8ff (refactor fused MoE API)
-    use_fused_path = envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.get()
+    # Both FC1 paths consume packed W13. The standalone SiTU in the
+    # custom op accounts for its pair order before quantization.
+    use_fused_path = fuse_fp4_situ_quant or envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.get()
+    if fuse_fp4_situ_quant and num_tokens == 0:
+        return
 
     # Only the FP8 block-wise path emits column-major activation scales.
     act_scale_col_major = False
@@ -818,9 +843,10 @@ def deep_moe_impl_fused(
         hidden_states_scale = None
         block_k = K
 
-    out1 = torch.empty(
-        (num_tokens_padded, N), device=hidden_states.device, dtype=torch.bfloat16
-    )
+    if not fuse_fp4_situ_quant:
+        out1 = torch.empty(
+            (num_tokens_padded, N), device=hidden_states.device, dtype=torch.bfloat16
+        )
 
     if use_fused_path:
         # ── fused path: moe_align + GEMM1 fused (gather read) ──
@@ -850,14 +876,21 @@ def deep_moe_impl_fused(
                 per_channel_quant,
             )
         elif use_mxfp4:
-            m_rows, inv_perm, expert_ids = grouped_gemm_nt_f4f4bf16_fused(
-                hidden_states,
-                hidden_states_scale,
-                w1,
-                w1_scale,
-                out1,
-                topk_ids,
-            )
+            if fuse_fp4_situ_quant:
+                a, a_scale, m_rows, inv_perm, expert_ids = (
+                    grouped_gemm_nt_f4f4fp4_situ_fused(
+                        hidden_states, hidden_states_scale, w1, w1_scale, topk_ids
+                    )
+                )
+            else:
+                m_rows, inv_perm, expert_ids = grouped_gemm_nt_f4f4bf16_fused(
+                    hidden_states,
+                    hidden_states_scale,
+                    w1,
+                    w1_scale,
+                    out1,
+                    topk_ids,
+                )
         elif use_w4a16:
             m_rows, inv_perm, expert_ids = grouped_gemm_nt_bf16i4bf16_fused(
                 hidden_states,
@@ -1005,7 +1038,7 @@ def deep_moe_impl_fused(
             swiglu_limit=swiglu_limit,
             expert_ids=expert_ids if use_fused_path else None,
         )
-    else:
+    elif not fuse_fp4_situ_quant:
         if activation == "situ":
             out2 = situ_and_mul(
                 out1,
@@ -1190,6 +1223,7 @@ def fused_experts_none_to_deep_gemm(
         gate_up_interleaved=moe_runner_config.gate_up_interleaved,
         out_hidden_states=output,
         pre_quant_input=pre_quant,
+        fuse_fp4_situ_quant=quant_info.fuse_fp4_situ_quant,
     )
 
     return StandardCombineInput(hidden_states=output)

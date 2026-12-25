@@ -21,9 +21,11 @@ def _make_name(*args):
 
 
 @cache_once
-def _jit_situ_and_mul_module(in_dtype: torch.dtype, out_dtype: torch.dtype) -> Module:
-    """Compile and cache the JIT SiTU-and-mul module for an (in, out) dtype pair."""
-    args = make_cpp_args(in_dtype, out_dtype, is_arch_support_pdl())
+def _jit_situ_and_mul_module(
+    in_dtype: torch.dtype, out_dtype: torch.dtype, packed_w13: bool = False
+) -> Module:
+    """Specialize the input layout at compile time."""
+    args = make_cpp_args(in_dtype, out_dtype, is_arch_support_pdl(), packed_w13)
     return load_jit(
         _make_name("situ_and_mul"),
         *args,
@@ -50,6 +52,8 @@ def situ_and_mul(
     out: Optional[torch.Tensor],
     beta: float,
     linear_beta: Optional[float],
+    *,
+    packed_w13: bool = False,
 ) -> torch.Tensor:
     """Fused SiTU (SoftCap-GLU) activation.
 
@@ -64,6 +68,7 @@ def situ_and_mul(
                   the output dtype (bf16 for an fp32 input)
     beta        : gate softcap scalar (e.g. 4.0)
     linear_beta : up softcap scalar (e.g. 25.0), or None to skip
+    packed_w13  : read the MXFP4_SITU_W13 FC1 output in logical channel order
     """
     hidden_size = input.shape[-1] // 2
     if out is None:
@@ -81,7 +86,7 @@ def situ_and_mul(
     out_2d = out.view(-1, hidden_size)
 
     has_linear_beta = linear_beta is not None
-    module = _jit_situ_and_mul_module(input_2d.dtype, out_2d.dtype)
+    module = _jit_situ_and_mul_module(input_2d.dtype, out_2d.dtype, packed_w13)
     module.run(
         input_2d,
         out_2d,

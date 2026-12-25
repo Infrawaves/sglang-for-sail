@@ -169,9 +169,9 @@ class DeepGemmKernelType(IntEnum):
     GROUPED_GEMM_NT_F8F4BF16_MASKED = auto()
     GROUPED_GEMM_NT_F8F4BF16_FUSED = auto()
 
-    # Dense BF16 GEMM (bf16 in / bf16 out, K-major). Appended last so that all
-    # existing IntEnum values stay unchanged.
+    # Dense BF16 GEMM (bf16 in / bf16 out, K-major).
     GEMM_NT_BF16BF16BF16 = auto()
+    GROUPED_GEMM_NT_F4F4FP4_SITU_FUSED = auto()
 
 
 # Legacy keys are (kind, N, K, E); W4A8 appends its dispatch layout.
@@ -449,6 +449,7 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
             DeepGemmKernelType.GROUPED_GEMM_NT_I8I8BF16_FUSED: _GroupedFusedWarmupExecutor_int8,
             DeepGemmKernelType.GROUPED_GEMM_NT_BF16_FUSED: _GroupedFusedWarmupExecutor_bf16,
             DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_FUSED: _GroupedFusedWarmupExecutor_fp4,
+            DeepGemmKernelType.GROUPED_GEMM_NT_F4F4FP4_SITU_FUSED: _GroupedFusedWarmupExecutor_fp4_situ,
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F4BF16_NOPAD: _GroupedNopadWarmupExecutor_w4a8,
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F4BF16_MASKED: _GroupedMaskedWarmupExecutor_w4a8,
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F4BF16_FUSED: _GroupedFusedWarmupExecutor_w4a8,
@@ -465,6 +466,14 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
     ) -> float:
         # FP32 input scales remain live while DeepGEMM converts their layout.
         _GB = 1 << 30
+        if kernel_type == DeepGemmKernelType.GROUPED_GEMM_NT_F4F4FP4_SITU_FUSED:
+            # K is packed bytes. One E8M0 pair per 32 packed bytes.
+            routes = max_m * executor_kwargs["top_k"]
+            size = (max_m + num_groups * n) * (k + 2 * ceil_div(k, 32))
+            # Include the BF16 FC1 temporary for a non-register selection.
+            size += routes * (n // 4 + 2 * ceil_div(n, 128) + 4 + 2 * n)
+            # Conservative bound on padded alignment metadata/workspace.
+            return (size + (routes + num_groups * 256) * 32 + num_groups * 16) / _GB
         if kernel_type in (
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F4BF16_NOPAD,
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F4BF16_MASKED,
@@ -1761,6 +1770,40 @@ class _GroupedFusedWarmupExecutor_fp4(_BaseWarmupExecutor):
             sorted_token_ids,
             aligned_num_m_blocks,
             config,
+        )
+
+
+class _GroupedFusedWarmupExecutor_fp4_situ(_BaseWarmupExecutor):
+    def __init__(self, max_m: int, n: int, k: int, num_groups: int, top_k: int):
+        # The base execute guard is exclusive. Compile the largest M too.
+        self.max_m = max_m + 1
+        self.top_k = top_k
+        self.lhs_q, self.lhs_s = _empty_token_uint8((max_m, k))
+        self.lhs_s = self.lhs_s.view(torch.uint16)
+        # Allocate the packed weight layout directly. The warmup values need
+        # no gate/up permutation, nor a second copy of the expert bank.
+        self.rhs_q = torch.empty((num_groups, n, k), device="cuda", dtype=torch.uint8)
+        self.rhs_s = torch.empty(
+            (num_groups, k // 32, n), device="cuda", dtype=torch.uint16
+        ).transpose(1, 2)
+        self.topk_ids = torch.randint(
+            0, num_groups, (max_m, top_k), device="cuda", dtype=torch.int32
+        )
+        rows = max_m * top_k
+        self.out = torch.empty((rows, n // 4), device="cuda", dtype=torch.uint8)
+        self.out_scale = torch.empty(
+            (rows, ceil_div(n, 128)), device="cuda", dtype=torch.uint16
+        )
+
+    def execute(self, m):
+        from sglang.srt.layers.deep_gemm_wrapper.entrypoint import _run_fp4_situ_fc1
+
+        rows = m * self.top_k
+        _run_fp4_situ_fc1(
+            (self.lhs_q[:m], self.lhs_s[:m]),
+            (self.rhs_q, self.rhs_s),
+            self.topk_ids[:m],
+            warmup_outputs=(self.out[:rows], self.out_scale[:rows]),
         )
 
 
