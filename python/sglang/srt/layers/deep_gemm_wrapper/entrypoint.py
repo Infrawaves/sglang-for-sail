@@ -718,6 +718,7 @@ def grouped_gemm_nt_f4f4bf16_nopad(
     configs=None,
     *,
     layout_ready_event: Optional[torch.cuda.Event] = None,
+    swizzle_b: bool = False,
 ):
     assert _is_sail, f"only ppu deepgemm support grouped_gemm_nt_f4f4bf16_nopad"
 
@@ -737,14 +738,26 @@ def grouped_gemm_nt_f4f4bf16_nopad(
         )
     )
 
+    # The store layout changes the JIT kernel. The event is launch-only.
+    layout = {"swizzle_b": True} if swizzle_b else {}
     launch_kwargs = (
         {"layout_ready_event": layout_ready_event}
         if layout_ready_event is not None
         else {}
     )
-    with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
+    with compile_utils.deep_gemm_execution_hook(
+        m, n, k, num_groups, kernel_type, **layout
+    ):
         deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_nopad(
-            lhs, rhs, bias, out, m_indices, m_rows, configs=best_config, **launch_kwargs
+            lhs,
+            rhs,
+            bias,
+            out,
+            m_indices,
+            m_rows,
+            configs=best_config,
+            **layout,
+            **launch_kwargs,
         )
 
 
