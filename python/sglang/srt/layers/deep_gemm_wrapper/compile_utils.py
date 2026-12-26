@@ -243,12 +243,21 @@ def _maybe_compile_deep_gemm_one_type_all(
         )
 
         with _local_rank_compile_lock(kernel_type, n, k, num_groups):
+            m_list = _BUILTIN_M_LIST
+            # FC2 counts routed rows. Include one BM128 per expert even when
+            # the token warmup list only reaches the small-M kernels.
+            if (
+                kernel_type == DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_NOPAD
+                and executor_kwargs.get("swizzle_b")
+                and max(m_list) < num_groups * 128
+            ):
+                m_list = [*m_list, num_groups * 128]
             _compile_deep_gemm_one_type_all(
                 kernel_type=kernel_type,
                 n=n,
                 k=k,
                 num_groups=num_groups,
-                m_list=_BUILTIN_M_LIST,
+                m_list=m_list,
                 **executor_kwargs,
             )
 
@@ -1405,8 +1414,15 @@ class _GroupedMaskedWarmupExecutor_fp4(_BaseWarmupExecutor):
 
 
 class _GroupedNopadWarmupExecutor_fp4(_BaseWarmupExecutor):
-    def __init__(self, max_m: int, n: int, k: int, num_groups: int):
+    def __init__(
+        self, max_m: int, n: int, k: int, num_groups: int, swizzle_b: bool = False
+    ):
+        # Dummy weights already have the physical shape. Only the compiled
+        # store layout changes, so no second copy of the expert bank is needed.
+        self.layout = {"swizzle_b": True} if swizzle_b else {}
         super().__init__(max_m, n, k, num_groups)
+        if swizzle_b:
+            self.max_m += 1  # The inherited execute guard is exclusive.
 
     def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
         self.lhs_q, self.lhs_s = _empty_token_uint8((max_m, k))
@@ -1424,6 +1440,7 @@ class _GroupedNopadWarmupExecutor_fp4(_BaseWarmupExecutor):
             self.bias,
             self.out[:m],
             m_indices=self.m_indices[:m],
+            **self.layout,
         )
 
 
