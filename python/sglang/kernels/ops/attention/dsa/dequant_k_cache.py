@@ -446,6 +446,8 @@ def _concat_cast_kv_fp8_pad_kernel(
     out_ptr,
     k_ptr,
     kr_ptr,
+    cache_ptr,
+    loc_ptr,
     num_tokens,
     k_stride,
     kr_stride,
@@ -458,13 +460,21 @@ def _concat_cast_kv_fp8_pad_kernel(
     offs_n = tl.arange(0, NOPE)
     head = NOPE + ROPE
     if row < num_tokens:
-        v_n = tl.load(k_ptr + row * k_stride + offs_n)
-        tl.store(out_ptr + row * head + offs_n, v_n.to(tl.float8e4nv))
+        if cache_ptr is not None:
+            slot = tl.load(loc_ptr + row).to(tl.int64)
+        v_n = tl.load(k_ptr + row * k_stride + offs_n).to(tl.float8e4nv)
+        tl.store(out_ptr + row * head + offs_n, v_n)
         # NoPE models pass ROPE=0; tl.arange rejects empty ranges, so skip statically.
         if ROPE > 0:
             offs_r = tl.arange(0, ROPE)
-            v_r = tl.load(kr_ptr + row * kr_stride + offs_r)
-            tl.store(out_ptr + row * head + NOPE + offs_r, v_r.to(tl.float8e4nv))
+            v_r = tl.load(kr_ptr + row * kr_stride + offs_r).to(tl.float8e4nv)
+            tl.store(out_ptr + row * head + NOPE + offs_r, v_r)
+        if cache_ptr is not None:
+            # Slot zero is reserved only in the paged cache, not in the flat KV.
+            if slot != 0:
+                tl.store(cache_ptr + slot * head + offs_n, v_n)
+                if ROPE > 0:
+                    tl.store(cache_ptr + slot * head + NOPE + offs_r, v_r)
     else:
         zero_n = tl.zeros([NOPE], dtype=tl.float32).to(tl.float8e4nv)
         tl.store(out_ptr + row * head + offs_n, zero_n)
@@ -479,32 +489,41 @@ def concat_cast_kv_fp8_pad(
     k: torch.Tensor,
     k_rope: torch.Tensor,
     num_tokens: int,
+    *,
+    cache: Optional[torch.Tensor] = None,
+    loc: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Fused non-prefix Q8KV8 KV prep: cast-concat k (nope latent) and k_rope
-    directly into the persistent fp8 kv_buf and zero the trailing pad band —
-    replaces the bf16 `_cat` materialization + `.copy_` cast + `.zero_()`
-    tail (3 kernels + one [tokens, 576] bf16 alloc).  Same bf16->fp8
-    store-cast the gather kernel uses (bit-identical bytes).
+    """Cast-concat MLA rows into flat FP8 storage and zero the trailing pad band.
 
-    ``out``: [total_rows, NOPE+ROPE] fp8 slice (total_rows = num_tokens + pad band);
-    ``k``: [num_tokens, NOPE] bf16 view; ``k_rope``: [num_tokens, ROPE] bf16.
+    ``out`` is [rows, head] or [rows, 1, head]. Only real rows have cache slots.
     """
-    total_rows, head = out.shape
+    total_rows, head = out.shape[0], out.shape[-1]
     nope = k.shape[-1]
     rope = k_rope.shape[-1]
     assert head == nope + rope and out.dtype == torch.float8_e4m3fn
-    k2 = k.view(num_tokens, nope)
-    kr2 = k_rope.view(num_tokens, rope)
-    assert k2.stride(-1) == 1 and (rope == 0 or kr2.stride(-1) == 1)
+    assert out.is_contiguous() and out.numel() == total_rows * head
+    assert k.shape[0] == k_rope.shape[0] == num_tokens <= total_rows
+    assert k.numel() == num_tokens * nope and k_rope.numel() == num_tokens * rope
+    assert k.stride(-1) == 1 and (rope == 0 or k_rope.stride(-1) == 1)
+    if cache is not None:
+        assert cache.dtype == out.dtype and cache.is_contiguous()
+        assert cache.shape[1:] == (1, head)
+        assert loc is not None and loc.numel() == num_tokens and loc.is_contiguous()
+        assert loc.dtype in (torch.int32, torch.int64)
+    if total_rows == 0:
+        return out
     _concat_cast_kv_fp8_pad_kernel[(total_rows,)](
         out,
-        k2,
-        kr2,
+        k,
+        k_rope,
+        cache,
+        loc,
         num_tokens,
-        k2.stride(0),
-        kr2.stride(0),
+        k.stride(0),
+        k_rope.stride(0),
         NOPE=nope,
         ROPE=rope,
+        num_warps=1 if cache is not None else 4,
     )
     return out
 

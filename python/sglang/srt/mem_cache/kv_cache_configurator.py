@@ -3652,6 +3652,17 @@ def calculate_mla_kv_cache_dim(
     # backend for the local role determines the local pool layout; the
     # inactive role may legitimately have a different default backend.
     disaggregation_mode = get_disagg().disaggregation_mode
+    # The PPU prefill-only producer sends native D576 rows to the decode peer.
+    # Unified serving still needs the packed layout for local FlashMLA decode.
+    if (
+        disaggregation_mode == "prefill"
+        and get_exec().kernel.dsa_prefill_backend == "flashmla_sparse_quantized"
+        and current_platform.is_sail()
+        and is_kimi_k31(model_config.hf_config)
+        and kv_cache_dtype == torch.float8_e4m3fn
+    ):
+        return kv_cache_dim
+
     if disaggregation_mode == "decode":
         uses_trtllm_kv_layout = get_exec().kernel.dsa_decode_backend == "trtllm"
     elif disaggregation_mode == "prefill":

@@ -696,10 +696,13 @@ class DeepseekSparseAttnBackend(
             not _is_hip
             and self.token_to_kv_pool.dtype == torch.float8_e4m3fn
             and not self.dsa_kv_cache_store_fp8
-            and "tilelang" in (self.dsa_prefill_impl, self.dsa_decode_impl)
+            and (
+                self.dsa_prefill_impl == "flashmla_sparse_quantized"
+                or "tilelang" in (self.dsa_prefill_impl, self.dsa_decode_impl)
+            )
         ):
-            # The one-shot FP8 dequantizers require scaled KV rows; TileLang
-            # consumes raw FP8 KV without per-block scales.
+            # The one-shot FP8 dequantizers require scaled KV rows; native FP8
+            # caches do not carry per-block scales.
             self.supports_mha_one_shot = False
         # Opt-in exact fast path for the Triton sparse-MLA prefill kernel.
         self.dsa_triton_union: int = _resolve_dsa_triton_union(
@@ -843,15 +846,21 @@ class DeepseekSparseAttnBackend(
         self.device_sm_major = self.device_capability[0]
         self.kv_cache_dtype = model_runner.kv_cache_dtype
 
-        if self.dsa_prefill_impl == "flashmla_sparse_quantized" and not (
-            _is_sail
-            and self.kimi_k31
-            and self.device_capability == (8, 9)
-            and self.dsa_kv_cache_store_fp8
-        ):
-            raise ValueError(
-                "flashmla_sparse_quantized requires Kimi-K3.1 on ZW-M890P "
-                "with a packed FP8 KV cache."
+        self._fuse_dsa_fp8_store = False
+        if self.dsa_prefill_impl == "flashmla_sparse_quantized":
+            if not (
+                _is_sail
+                and self.kimi_k31
+                and self.device_capability == (8, 9)
+                and self.kv_cache_dtype == torch.float8_e4m3fn
+            ):
+                raise ValueError(
+                    "flashmla_sparse_quantized requires Kimi-K3.1 on ZW-M890P "
+                    "with an FP8 E4M3 KV cache."
+                )
+            # Only native FP8 rows share the flat FlashMLA input layout.
+            self._fuse_dsa_fp8_store = (
+                not self.dsa_kv_cache_store_fp8 and self._can_write_dsa_slots_directly()
             )
 
         # Unsupported flashmla_sparse_q8 configs must fail at launch, not mid-forward.
@@ -2500,6 +2509,23 @@ class DeepseekSparseAttnBackend(
 
         self.forward_metadata = metadata
 
+    def _can_write_dsa_slots_directly(self) -> bool:
+        from sglang.srt.mem_cache.memory_pool import (
+            DSATokenToKVPool,
+            HybridLinearKVPool,
+        )
+
+        pool = self.token_to_kv_pool
+        if type(pool) is HybridLinearKVPool:
+            pool = pool.full_kv_pool
+        # Other pools can translate slot IDs or select a different cache layout.
+        return (
+            type(pool) is DSATokenToKVPool
+            and not pool.requires_physical_write_loc
+            and not pool.write_loc_is_dcp_resolved
+            and get_parallel().attn_dcp_size == 1
+        )
+
     @dsa_sparse_nvtx
     def forward_extend(
         self,
@@ -2565,20 +2591,40 @@ class DeepseekSparseAttnBackend(
                 is_prefill=True,
             )
 
+        fused_store_loc = None
+        quantized_prefill = dsa_impl == "flashmla_sparse_quantized"
         if k is not None:
             assert v is not None
+            if quantized_prefill and (k_rope is None or k_rope.shape[0] != k.shape[0]):
+                raise ValueError("Quantized prefill requires one k_rope row per K row")
             if save_kv_cache:
                 cache_loc = (
                     forward_batch.out_cache_loc
                     if not layer.is_cross_attention
                     else forward_batch.encoder_out_cache_loc
                 )
-                self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore
-                    layer,
-                    cache_loc,
-                    k,
-                    k_rope,
-                )
+                cache_k, cache_k_rope = k, k_rope
+                if quantized_prefill:
+                    # Both writers read consecutive slots and one K row per slot.
+                    num_slots = cache_loc.numel()
+                    if num_slots > k.shape[0]:
+                        raise ValueError(
+                            f"cache_loc has {num_slots} slots but K has {k.shape[0]} rows"
+                        )
+                    cache_loc = cache_loc.contiguous()
+                    if num_slots < k.shape[0]:
+                        # Keep the padded rows only in the flat FlashMLA input.
+                        cache_k, cache_k_rope = k[:num_slots], k_rope[:num_slots]
+                    elif (
+                        self._fuse_dsa_fp8_store
+                        and metadata.page_table_1_flattened is None
+                        and k.dtype == k_rope.dtype == torch.bfloat16
+                    ):
+                        fused_store_loc = cache_loc
+                if fused_store_loc is None:
+                    self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore
+                        layer, cache_loc, cache_k, cache_k_rope
+                    )
 
         # Use MHA kernel if in MHA_ONE_SHOT mode
         if self.use_mha:
@@ -2728,7 +2774,13 @@ class DeepseekSparseAttnBackend(
             if q_all is None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             return self._forward_flashmla_sparse_quantized(
-                q_all, kv_cache, k, k_rope, topk_indices, layer
+                q_all,
+                kv_cache,
+                k,
+                k_rope,
+                topk_indices,
+                layer,
+                fused_store_loc=fused_store_loc,
             )
         elif dsa_impl in (
             "flashmla_sparse",
@@ -3212,22 +3264,45 @@ class DeepseekSparseAttnBackend(
         k_rope: torch.Tensor,
         topk_indices: torch.Tensor,
         layer: RadixAttention,
+        *,
+        fused_store_loc: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from flash_mla import flash_mla_sparse_quantized_fwd
 
         metadata = self.forward_metadata
         slots = metadata.page_table_1_flattened
         if slots is None:
+            if fused_store_loc is not None:
+                from sglang.srt.utils.async_probe import maybe_detect_oob
+
+                maybe_detect_oob(
+                    fused_store_loc, 0, kv_cache.shape[0], "set_mla_kv_buffer (MLA)"
+                )
             num_kv_tokens = k.shape[0]
             kv = k.new_empty(
-                (num_kv_tokens, q_all.shape[-1]), dtype=torch.float8_e4m3fn
+                (num_kv_tokens, 1, q_all.shape[-1]), dtype=torch.float8_e4m3fn
             )
-            kv_cache = concat_cast_kv_fp8_pad(kv, k, k_rope, num_kv_tokens).unsqueeze(1)
+            kv_cache = concat_cast_kv_fp8_pad(
+                kv,
+                k,
+                k_rope,
+                num_kv_tokens,
+                cache=kv_cache if fused_store_loc is not None else None,
+                loc=fused_store_loc,
+            )
         else:
             if self.attn_dcp_size > 1:
                 # dcp_gather_kv_cache already put these rows in request order.
                 slots = self.get_device_int32_arange(slots.numel())
-            kv_cache = gather_dequant_requant_fp8_paged_dsa(kv_cache, slots)
+            if not self.dsa_kv_cache_store_fp8:
+                # Gather bytes in ragged query order without an FP8 round trip.
+                kv_cache = (
+                    kv_cache.view(torch.uint8)
+                    .index_select(0, slots)
+                    .view(kv_cache.dtype)
+                )
+            else:
+                kv_cache = gather_dequant_requant_fp8_paged_dsa(kv_cache, slots)
 
         # FlashMLA sparse kernel requires num_heads to be a multiple of 64 (Hopper) or 128 (Blackwell)
         # When using TP, num_heads might be smaller (e.g., 256//8=32)
@@ -4842,7 +4917,8 @@ class DeepseekSparseAttnBackend(
             # disable for MTP
             (
                 self.dsa_kv_cache_store_fp8
-                or self.dsa_prefill_impl == "flashmla_sparse_q8"
+                or self.dsa_prefill_impl
+                in ("flashmla_sparse_q8", "flashmla_sparse_quantized")
             )
             # flashmla_sparse_q8 always gathers KV into a contiguous fp8 buffer;
             # it is RAGGED whatever the pool dtype, since its dispatch lives there.
