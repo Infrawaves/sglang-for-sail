@@ -2900,20 +2900,47 @@ class KimiK3DeltaAttention(nn.Module):
             fused_onorm = self.attn._k3_onorm_consumed
         if defer_f_b:
             self.attn._k3_deferred_f_b = False
-        if not fused_onorm:
-            norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
-            core_attn_out = self.o_norm(core_attn_out, norm_gate)
-        core_attn_out = core_attn_out.squeeze(0).flatten(-2)
-        # Back to the boundary's interleave rows before o_proj, whose input is
-        # narrower than its output; o_proj is row-wise.
-        core_attn_out = cp_sequence_to_interleave_order(
-            core_attn_out, forward_batch, gathered_rows
+        core_attn_out = self._norm_and_interleave(
+            core_attn_out,
+            g_proj_states,
+            forward_batch,
+            gathered_rows,
+            cp_size,
+            fused_onorm,
         )
         if self.all_reduce_fusion:
             out = _k3_symm_o_proj_out(self.o_proj, core_attn_out)
             partial, _ = self.o_proj(core_attn_out, output_tensor=out)
             return partial
         return self.o_proj(core_attn_out)[0]
+
+    def _norm_and_interleave(
+        self, x, gate, forward_batch, gathered_rows, cp_size, fused_onorm
+    ):
+        if not fused_onorm:
+            if (
+                _is_sail
+                and cp_size > 1
+                and forward_batch.attn_cp_metadata.gather_index is None
+                and forward_batch.attn_cp_metadata.total_seq_lens == gathered_rows
+            ):
+                from sglang.kernels.ops.layernorm.k3_kda_norm import (
+                    kimi_k3_kda_norm_interleave,
+                )
+
+                out = kimi_k3_kda_norm_interleave(
+                    x.squeeze(0).flatten(-2),
+                    gate,
+                    self.o_norm.weight,
+                    cp_size=cp_size,
+                    eps=self.o_norm.eps,
+                )
+                if out is not None:
+                    return out
+            x = self.o_norm(x, gate.unflatten(-1, (-1, self.head_dim)))
+        return cp_sequence_to_interleave_order(
+            x.squeeze(0).flatten(-2), forward_batch, gathered_rows
+        )
 
 
 class KimiK3MLAAttention(DeepseekV2AttentionMLA):
