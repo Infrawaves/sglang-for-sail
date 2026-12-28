@@ -252,6 +252,7 @@ class TestFlashKDAStridedInputs(CustomTestCase):
 
                 fwd = Mock(side_effect=run_kernel)
                 pla_module = ModuleType("pla")
+                pla_module.__version__ = "1.2.0"
                 prefill_module = ModuleType("pla.prefill")
                 flashkda_module = ModuleType("pla.prefill.flashkdapro")
                 pla_module.prefill = prefill_module
@@ -283,7 +284,7 @@ class TestFlashKDAStridedInputs(CustomTestCase):
                         },
                     ),
                 ):
-                    output = kda_flashkda.FlashKDAKernel()._flashkda_extend(
+                    args = dict(
                         **inputs,
                         ssm_states=states,
                         cache_indices=cache_indices,
@@ -296,6 +297,15 @@ class TestFlashKDAStridedInputs(CustomTestCase):
                         req_pool_indices_cpu=cache_indices.to(torch.int64),
                         pla_prefill_metadata=metadata,
                     )
+
+                    extend = kda_flashkda.FlashKDAKernel()._flashkda_extend
+                    if use_pla:
+                        # Old PLA can silently read packed Q/K/V as dense rows.
+                        with patch.object(pla_module, "__version__", "1.0.0"):
+                            with self.assertRaisesRegex(RuntimeError, "PLA >= 1.2.0"):
+                                extend(**args)
+                        self.assertTrue(torch.equal(states, initial_pool))
+                    output = extend(**args)
 
                 fwd.assert_called_once()
                 self.assertEqual(output.shape, q.shape)
@@ -425,6 +435,7 @@ def test_ppu_flashkda_dispatches_to_platform_operator(
 
     flashkda_fwd = Mock(side_effect=flashkda_mock)
     pla_module = ModuleType("pla")
+    pla_module.__version__ = "1.2.0"
     prefill_module = ModuleType("pla.prefill")
     flashkda_module = ModuleType("pla.prefill.flashkdapro")
     pla_module.prefill = prefill_module

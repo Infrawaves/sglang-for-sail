@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from functools import cache
 from numbers import Integral
 from typing import TYPE_CHECKING, Optional
 
 import torch
+from packaging.version import Version
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
@@ -57,6 +59,14 @@ def _pla_host_offsets(
     if offsets[-1] != num_tokens:
         return None
     return tuple(offsets)
+
+
+@cache
+def _require_strided_pla(version: str) -> None:
+    if Version(version) < Version("1.2.0"):
+        raise RuntimeError(
+            f"PPU FlashKDA requires PLA >= 1.2.0 for token-strided Q/K/V; found {version}"
+        )
 
 
 def _load_flash_kda():
@@ -418,7 +428,10 @@ class FlashKDAKernel(LinearAttnKernelBase):
         req_pool_indices_cpu: Optional[torch.Tensor],
         pla_prefill_metadata: Optional[ForwardMetadata],
     ) -> torch.Tensor:
+        import pla
         from pla.prefill.flashkdapro import flashkda_fwd
+
+        _require_strided_pla(pla.__version__)
 
         logger.info_once(
             "USE PPU SAIL CUDA PLA kernel: flashkda_fwd (KDA prefill/extend)"
@@ -475,16 +488,18 @@ class FlashKDAKernel(LinearAttnKernelBase):
             final_state = torch.empty_like(initial_state)
             state_kwargs = dict(initial_state=initial_state, final_state=final_state)
 
+        # Keep the token stride of views split from a packed projection.
+        shape = (num_tokens, num_heads, head_dim)
         out_buf = torch.empty_like(v, memory_format=torch.contiguous_format)
         flashkda_fwd(
-            q=q.view(batch_size * seq_len, num_heads, head_dim),
-            k=k.view(batch_size * seq_len, num_heads, head_dim),
-            v=v.view(batch_size * seq_len, num_heads, head_dim),
-            g=g.view(batch_size * seq_len, num_heads, head_dim),
+            q=q.view(shape),
+            k=k.view(shape),
+            v=v.view(shape),
+            g=g.view(shape),
             beta=beta,
             A_log=A_log,
             dt_bias=dt_bias,
-            out=out_buf.view(batch_size * seq_len, num_heads, head_dim),
+            out=out_buf.view(shape),
             scale=scale,
             lower_bound=lower_bound,
             cu_seqlens=query_start_loc,
