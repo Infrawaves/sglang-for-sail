@@ -327,6 +327,8 @@ class DeepGemmMoeQuantInfo(MoeQuantInfo):
     w2_inv_scale: float = 1.0
     # PPU GroupedFused FC1 consumes interleaved gate/up weights and scales.
     fuse_fp4_situ_quant: bool = False
+    # Only FC2 consumes this row permutation of W2 and its scales.
+    w2_swizzle_b: bool = False
 
     def __post_init__(self):
         if self.use_mxfp8:

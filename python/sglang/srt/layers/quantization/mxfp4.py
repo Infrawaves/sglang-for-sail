@@ -251,7 +251,11 @@ if _is_hip:
 if is_sail():
     try:
         # necessary call for mxfp4 deepgemm usage
-        from deep_gemm import preprocess_mxfp4_scales
+        from deep_gemm import (
+            PreprocessMode,
+            preprocess_mxfp4_scales,
+            preprocess_weights_and_scales,
+        )
     except ImportError as e:
         from sglang.srt.utils import logger
 
@@ -1072,6 +1076,22 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         return is_kimi_k3(process_model_config().hf_config)
 
+    def _can_swizzle_fp4_w2(self, layer) -> bool:
+        # Only the standard DeepGEMM runner uses NoPad FC2 for every batch.
+        return (
+            _is_sail
+            and not self.use_mega_moe
+            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+            and get_device_sm() == 89
+            and layer.moe_ep_size == 1
+            and get_moe_a2a_backend().is_none()
+            and self.runner.runner_backend.is_deep_gemm()
+            and self.runner.fused_func is not None
+            and not self.runner.lora_enabled
+            and not self.with_bias
+            and layer.w2_weight.shape[1] % 16 == 0
+        )
+
     def process_weights_after_loading(self, layer):
         if get_moe_a2a_backend().is_mori() and hasattr(layer, "dispatcher"):
             # Resolve MORI dtype overrides and build the EPv2 op before KV cache
@@ -1079,8 +1099,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer.dispatcher.set_quant_config({})
 
         if getattr(self, "use_deepgemm_mxfp4_w4a8", False):
-            from deep_gemm import PreprocessMode, preprocess_weights_and_scales
-
             down_k = layer.w2_weight.shape[-1] * 2
             down_k_pad = round_up(down_k, 128) - down_k
             if down_k_pad:
@@ -1177,37 +1195,52 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer._mxfp4_backend = "marlin"
             return
 
-        if getattr(layer, "_ppu_fp4_situ_quant", False):
-            # Do not interleave an already prepared pair a second time.
+        if getattr(layer, "_ppu_fp4_situ_quant", False) or getattr(
+            layer, "_ppu_fp4_w2_swizzle_b", False
+        ):
+            # Both layouts are fixed at load time for prefill and decode.
             return
+        swizzle_b = self._can_swizzle_fp4_w2(layer)
         if self._can_fuse_fp4_situ_quant(layer):
             if not deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
                 raise RuntimeError(
                     "SGLANG_K3_FP4_FC1_FUSE_SITU_QUANT requires an available "
                     "DeepGEMM installation and SGLANG_ENABLE_JIT_DEEPGEMM=1."
                 )
-            import deep_gemm
 
             # One packed layout for all M. DeepGEMM chooses the epilogue
             # after moe_align has selected the actual tile for this batch.
-            if not hasattr(deep_gemm.PreprocessMode, "MXFP4_SITU_W13"):
+            if not hasattr(PreprocessMode, "MXFP4_SITU_W13"):
                 raise RuntimeError("SiTU FC1 requires DeepGEMM with MXFP4_SITU_W13 support")
-            w13, w13_scale = deep_gemm.preprocess_weights_and_scales(
-                deep_gemm.PreprocessMode.MXFP4_SITU_W13,
+            w13, w13_scale = preprocess_weights_and_scales(
+                PreprocessMode.MXFP4_SITU_W13,
                 True,
                 layer.w13_weight.data,
                 layer.w13_weight_scale.data,
             )
-            w2_scale = deep_gemm.preprocess_mxfp4_scales(layer.w2_weight_scale.data)
+            if swizzle_b:
+                w2, w2_scale = preprocess_weights_and_scales(
+                    PreprocessMode.MXFP4,
+                    False,
+                    layer.w2_weight.data,
+                    layer.w2_weight_scale.data,
+                    swizzle_b=True,
+                )
+                layer.w2_weight.data = w2
+                layer.w2_weight_scale.data = w2_scale
+                layer._ppu_fp4_w2_swizzle_b = True
+            else:
+                layer.w2_weight_scale.data = preprocess_mxfp4_scales(
+                    layer.w2_weight_scale.data
+                )
             layer.w13_weight.data = w13
             layer.w13_weight_scale.data = w13_scale
-            layer.w2_weight_scale.data = w2_scale
             layer._ppu_fp4_situ_quant = True
             layer._mxfp4_backend = "deep_gemm"
             torch.cuda.empty_cache()
             return
 
-        if self.use_deep_gemm or self.use_mega_moe:
+        if self.use_deep_gemm or self.use_mega_moe or swizzle_b:
             # PPU DeepGEMM MoE uses FP4xFP4 (f4f4) with preprocess_mxfp4_scales.
             # The SM100 path below assumes FP8 activations + FP4 weights via
             # recipe=(1,32) and f8f8 APIs that accept logical-K recipes; PPU's
@@ -1263,10 +1296,22 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     torch.stack(list(layer.w13_weight_scale), dim=0)
                 )
                 layer.w13_weight_scale = Parameter(w13_scale, requires_grad=False)
-                w2_scale = preprocess_mxfp4_scales(
-                    torch.stack(list(layer.w2_weight_scale), dim=0)
-                )
-                layer.w2_weight_scale = Parameter(w2_scale, requires_grad=False)
+                if swizzle_b:
+                    w2, w2_scale = preprocess_weights_and_scales(
+                        PreprocessMode.MXFP4,
+                        False,
+                        layer.w2_weight.data,
+                        layer.w2_weight_scale.data,
+                        swizzle_b=True,
+                    )
+                    layer.w2_weight.data = w2
+                    layer.w2_weight_scale.data = w2_scale
+                    layer._ppu_fp4_w2_swizzle_b = True
+                else:
+                    w2_scale = preprocess_mxfp4_scales(
+                        torch.stack(list(layer.w2_weight_scale), dim=0)
+                    )
+                    layer.w2_weight_scale = Parameter(w2_scale, requires_grad=False)
                 layer._mxfp4_backend = "deep_gemm"
                 torch.cuda.empty_cache()
                 return
@@ -2247,13 +2292,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return self.runner.run(dispatch_output, quant_info)
 
         fuse_fp4_situ_quant = getattr(layer, "_ppu_fp4_situ_quant", False)
-        if fuse_fp4_situ_quant and (
+        w2_swizzle_b = getattr(layer, "_ppu_fp4_w2_swizzle_b", False)
+        if (fuse_fp4_situ_quant or w2_swizzle_b) and (
             self.runner.fused_func is None or self.runner.lora_enabled
         ):
-            raise RuntimeError(
-                "Interleaved FP4 SiTU weights require the fused DeepGEMM runner."
-            )
-        if self.use_deep_gemm or fuse_fp4_situ_quant:
+            raise RuntimeError("Packed FP4 weights require the fused DeepGEMM runner.")
+        if self.use_deep_gemm or fuse_fp4_situ_quant or w2_swizzle_b:
             # Handles standard AND deepep_ll/deepep_normal dispatch formats via
             # the runner's registered pre/post-permute functions. Must run
             # before the `.topk_output` unpack below: deepep dispatch outputs
@@ -2281,6 +2325,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     b2=layer.w2_weight_bias if self.with_bias else None,
                     use_mxfp4=True,
                     fuse_fp4_situ_quant=fuse_fp4_situ_quant,
+                    w2_swizzle_b=w2_swizzle_b,
                     w13_scale=layer.w13_weight_scale,
                     w2_scale=layer.w2_weight_scale,
                     block_shape=[0, 16],

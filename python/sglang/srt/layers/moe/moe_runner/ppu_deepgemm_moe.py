@@ -144,6 +144,7 @@ def grouped_gemm_nt_f4f4bf16_nopad_fake(
     C: torch.Tensor,
     m_indices: torch.Tensor,
     m_rows: torch.Tensor,
+    swizzle_b: bool = False,
 ) -> None:
     return
 
@@ -158,9 +159,10 @@ def grouped_gemm_nt_f4f4bf16_nopad(
     C: torch.Tensor,
     m_indices: torch.Tensor,
     m_rows: torch.Tensor,
+    swizzle_b: bool = False,
 ) -> None:
     deep_gemm_wrapper.grouped_gemm_nt_f4f4bf16_nopad(
-        (A, As), (B, Bs), bias, C, m_indices, m_rows
+        (A, As), (B, Bs), bias, C, m_indices, m_rows, swizzle_b=swizzle_b
     )
 
 
@@ -757,6 +759,7 @@ def deep_moe_impl_fused(
     w2_inv_scale: float = 1.0,
     pre_quant_input: Optional[Mxfp4RoutedInputPreQuant] = None,
     fuse_fp4_situ_quant: bool = False,
+    w2_swizzle_b: bool = False,
 ):
     block_align = 1
 
@@ -1116,7 +1119,15 @@ def deep_moe_impl_fused(
         )
         if submit_shared_rs is None:
             grouped_gemm_nt_f4f4bf16_nopad(
-                a, a_scale, w2, w2_scale, b2, out3, expert_ids, num_recv_tokens_per_expert
+                a,
+                a_scale,
+                w2,
+                w2_scale,
+                b2,
+                out3,
+                expert_ids,
+                num_recv_tokens_per_expert,
+                swizzle_b=w2_swizzle_b,
             )
         else:
             layout_ready_event = torch.cuda.Event()
@@ -1128,6 +1139,7 @@ def deep_moe_impl_fused(
                 expert_ids,
                 num_recv_tokens_per_expert,
                 layout_ready_event=layout_ready_event,
+                swizzle_b=w2_swizzle_b,
             )
             submit_shared_rs(layout_ready_event)
     elif use_w4a16:
@@ -1224,6 +1236,7 @@ def fused_experts_none_to_deep_gemm(
         out_hidden_states=output,
         pre_quant_input=pre_quant,
         fuse_fp4_situ_quant=quant_info.fuse_fp4_situ_quant,
+        w2_swizzle_b=quant_info.w2_swizzle_b,
     )
 
     return StandardCombineInput(hidden_states=output)

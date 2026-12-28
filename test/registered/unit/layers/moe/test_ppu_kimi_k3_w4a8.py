@@ -248,12 +248,13 @@ def test_w4a8_preprocess_keeps_independent_inverse_scales(a2a):
             float(len(calls) + 1),
         )
 
-    fake_dg = SimpleNamespace(
-        PreprocessMode=SimpleNamespace(W4A8_MXFP4_MMA=sentinel.w4a8),
-        preprocess_weights_and_scales=preprocess,
-    )
     with (
-        patch.dict(sys.modules, {"deep_gemm": fake_dg}),
+        patch.multiple(
+            mxfp4,
+            PreprocessMode=SimpleNamespace(W4A8_MXFP4_MMA=sentinel.w4a8),
+            preprocess_weights_and_scales=preprocess,
+            create=True,
+        ),
         patch.object(torch.cuda, "empty_cache"),
         patch.object(mxfp4, "get_moe_a2a_backend", return_value=a2a),
     ):
@@ -288,12 +289,13 @@ def test_w4a8_preprocess_pads_tp_down_k_after_loading():
         inputs.append((weight.clone(), scale.clone()))
         return weight, scale, 1.0
 
-    fake_dg = SimpleNamespace(
-        PreprocessMode=SimpleNamespace(W4A8_MXFP4_MMA=sentinel.w4a8),
-        preprocess_weights_and_scales=preprocess,
-    )
     with (
-        patch.dict(sys.modules, {"deep_gemm": fake_dg}),
+        patch.multiple(
+            mxfp4,
+            PreprocessMode=SimpleNamespace(W4A8_MXFP4_MMA=sentinel.w4a8),
+            preprocess_weights_and_scales=preprocess,
+            create=True,
+        ),
         patch.object(torch.cuda, "empty_cache"),
         patch.object(mxfp4, "get_moe_a2a_backend", return_value=MoeA2ABackend.NONE),
     ):

@@ -1,7 +1,6 @@
-"""CPU contracts for Kimi-K3's PPU GroupedFused SiTU + MXFP4 epilogue."""
+"""CPU contracts for Kimi-K3's PPU FP4 SiTU FC1 and NoPad FC2."""
 
 import inspect
-import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -47,16 +46,32 @@ def stack(monkeypatch):
         2, 1, 32
     )
     layer.w13_weight_scale = torch.full((2, 256, 2), 127, dtype=torch.uint8)
-    layer.w2_weight = torch.empty((2, 64, 64), dtype=torch.uint8)
-    layer.w2_weight_scale = torch.full((2, 64, 4), 127, dtype=torch.uint8)
+    rows = torch.arange(64, dtype=torch.uint8)[None, :, None]
+    layer.w2_weight = rows.repeat(2, 1, 64)
+    layer.w2_weight_scale = (rows + 100).repeat(2, 1, 4)
 
-    def preprocess(mode, fuse_activation, w, s):
-        assert mode == "situ_w13" and fuse_activation
+    def preprocess(mode, fuse_activation, w, s, *, swizzle_b=False):
         assert s.dtype == torch.uint8
+        if swizzle_b:
+            assert mode == "mxfp4" and not fuse_activation
+            idx = (
+                torch.arange(w.shape[1])
+                .view(-1, 2, 4, 2, 2, 2)
+                .permute(0, 3, 1, 4, 2, 5)
+                .flatten()
+            )
+            sf = s[:, idx].view(torch.uint16).transpose(1, 2).contiguous()
+            return w[:, idx], sf.transpose(1, 2)
+
+        assert mode == "situ_w13" and fuse_activation
+
         def pack(x):
-            return x.view(x.shape[0], 2, -1, 4, 4, 2, x.shape[-1]).permute(
-                0, 2, 4, 5, 3, 1, 6
-            ).contiguous().view_as(x)
+            return (
+                x.view(x.shape[0], 2, -1, 4, 4, 2, x.shape[-1])
+                .permute(0, 2, 4, 5, 3, 1, 6)
+                .contiguous()
+                .view_as(x)
+            )
 
         return pack(w), pack(s).view(torch.uint16)
 
@@ -66,9 +81,9 @@ def stack(monkeypatch):
         preprocess_mxfp4_scales=lambda s: s.view(torch.uint16),
         moe_align_block_size=Mock(),
         m_grouped_gemm_fp4_fp4_bf16_nt_fused=Mock(),
+        m_grouped_gemm_fp4_fp4_bf16_nt_nopad=Mock(),
     )
     hf = SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
-    monkeypatch.setitem(sys.modules, "deep_gemm", dg)
     monkeypatch.setattr(mxfp4, "_is_sail", True)
     monkeypatch.setattr(mxfp4.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True)
     monkeypatch.setattr(mxfp4, "get_device_sm", lambda: 89)
@@ -76,10 +91,16 @@ def stack(monkeypatch):
     monkeypatch.setattr(
         mxfp4, "process_model_config", lambda: SimpleNamespace(hf_config=hf)
     )
-    monkeypatch.setattr(
-        mxfp4, "preprocess_mxfp4_scales", dg.preprocess_mxfp4_scales, raising=False
-    )
+    for name in (
+        "PreprocessMode",
+        "preprocess_mxfp4_scales",
+        "preprocess_weights_and_scales",
+    ):
+        monkeypatch.setattr(mxfp4, name, getattr(dg, name), raising=False)
     monkeypatch.setattr(entrypoint, "deep_gemm", dg, raising=False)
+    monkeypatch.setattr(entrypoint, "_is_sail", True)
+    monkeypatch.setattr(entrypoint, "tuner", Mock(), raising=False)
+    monkeypatch.setattr(compile_utils, "deep_gemm", dg, raising=False)
     monkeypatch.setattr(torch.cuda, "empty_cache", Mock())
     monkeypatch.setattr(ppu, "SGLANG_PROFILE_NVTX", False)
     with (
@@ -90,21 +111,21 @@ def stack(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "case",
+    "case,swizzle_b",
     [
-        "off",
-        "other_model",
-        "ep",
-        "non_situ",
-        "different_beta",
-        "with_bias",
-        "lora",
-        "interleaved",
-        "no_fused_runner",
-        "tp_fused_off",
+        ("off", True),
+        ("other_model", True),
+        ("ep", False),
+        ("non_situ", True),
+        ("different_beta", True),
+        ("with_bias", False),
+        ("lora", False),
+        ("interleaved", True),
+        ("no_fused_runner", False),
+        ("tp_fused_off", True),
     ],
 )
-def test_unselected_layout_stays_split(stack, case):
+def test_unselected_fc1_layout_stays_split(stack, case, swizzle_b):
     method, layer, dg, hf = stack
     assert envs.SGLANG_K3_FP4_FC1_FUSE_SITU_QUANT.default is False
     if case == "other_model":
@@ -131,9 +152,10 @@ def test_unselected_layout_stays_split(stack, case):
         envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.override(case != "tp_fused_off"),
     ):
         method.process_weights_after_loading(layer)
-    dg.preprocess_weights_and_scales.assert_not_called()
+    assert dg.preprocess_weights_and_scales.call_count == int(swizzle_b)
     assert torch.equal(layer.w13_weight, w)
     assert not getattr(layer, "_ppu_fp4_situ_quant", False)
+    assert getattr(layer, "_ppu_fp4_w2_swizzle_b", False) is swizzle_b
     assert getattr(layer, "_derived_weight_cache_error", None) is None
 
 
@@ -165,7 +187,54 @@ def test_disabled_jit_rejected_before_interleaving(stack):
     assert layer.w13_weight_scale.dtype == torch.uint8
 
 
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_swizzles_w2_and_scales_once_without_fc1_fusion(stack, tp):
+    method, layer, dg, _ = stack
+    layer.moe_tp_size = tp
+    with (
+        envs.SGLANG_K3_FP4_FC1_FUSE_SITU_QUANT.override(False),
+        envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.override(False),
+    ):
+        method.process_weights_after_loading(layer)
+        method.process_weights_after_loading(layer)
+    dg.preprocess_weights_and_scales.assert_called_once()
+    assert layer._ppu_fp4_w2_swizzle_b
+    assert not getattr(layer, "_ppu_fp4_situ_quant", False)
+    assert layer.w13_weight[0, :4, 0].tolist() == [0, 1, 2, 3]
+    assert layer.w2_weight[0, :4, 0].tolist() == [0, 1, 8, 9]
+    assert layer.w2_weight[0, 32:36, 0].tolist() == [4, 5, 12, 13]
+    sf = layer.w2_weight_scale.contiguous().view(torch.uint8)
+    assert sf[0, :4, 0].tolist() == [100, 101, 108, 109]
+    assert sf[0, 32:36, 0].tolist() == [104, 105, 112, 113]
+
+
+def test_fc1_fusion_does_not_require_swizzled_w2(stack):
+    method, layer, dg, _ = stack
+    layer.w2_weight = layer.w2_weight[:, :56].contiguous()
+    layer.w2_weight_scale = layer.w2_weight_scale[:, :56].contiguous()
+    w2 = layer.w2_weight.clone()
+    method.process_weights_after_loading(layer)
+    dg.preprocess_weights_and_scales.assert_called_once()
+    assert layer._ppu_fp4_situ_quant
+    assert not getattr(layer, "_ppu_fp4_w2_swizzle_b", False)
+    assert torch.equal(layer.w2_weight, w2)
+    assert layer.w2_weight_scale.dtype == torch.uint16
+
+
+def test_auto_runner_swizzles_w2_without_fc1_fusion(stack):
+    method, layer, _, _ = stack
+    method.use_deep_gemm = False
+    method.runner.run = Mock()
+    with envs.SGLANG_K3_FP4_FC1_FUSE_SITU_QUANT.override(False):
+        method.process_weights_after_loading(layer)
+        method.apply(layer, Mock())
+    info = method.runner.run.call_args.args[1]
+    assert info.w2_swizzle_b
+    assert not info.fuse_fp4_situ_quant
+
+
 @pytest.mark.parametrize("m,prequantized", [(1, False), (3, True)])
+@pytest.mark.parametrize("tp", [4, 8])
 @pytest.mark.parametrize(
     "config,register",
     [
@@ -176,12 +245,13 @@ def test_disabled_jit_rejected_before_interleaving(stack):
     ],
 )
 def test_interleaved_fc1_feeds_nopad_in_decode_and_prefill(
-    stack, m, prequantized, config, register
+    stack, m, prequantized, tp, config, register
 ):
     method, layer, dg, _ = stack
+    layer.moe_tp_size = tp
     method.process_weights_after_loading(layer)
     method.process_weights_after_loading(layer)
-    dg.preprocess_weights_and_scales.assert_called_once()
+    assert dg.preprocess_weights_and_scales.call_count == 2
     assert layer.w13_weight[0, :4, 0].tolist() == [0, 128, 8, 136]
     x = torch.empty((m, 64), dtype=torch.bfloat16)
     q = torch.empty((m, 32), dtype=torch.uint8)
@@ -227,17 +297,19 @@ def test_interleaved_fc1_feeds_nopad_in_decode_and_prefill(
             return_value=activation,
         ) as packed_situ,
         patch.object(ppu, "situ_and_mul") as situ,
-        patch.object(ppu, "grouped_gemm_nt_f4f4bf16_nopad") as fc2,
         patch.object(
-            ppu.deep_gemm_wrapper, "grouped_gemm_nt_f4f4bf16_nopad"
-        ) as fc2_overlap,
+            ppu,
+            "grouped_gemm_nt_f4f4bf16_nopad",
+            wraps=inspect.unwrap(ppu.grouped_gemm_nt_f4f4bf16_nopad),
+        ) as fc2,
         patch.object(torch.cuda, "Event") as event,
         patch.object(ppu, "ep_gather") as gather,
     ):
         result = method.apply(layer, dispatch)
     assert quant.call_count == int(not prequantized) + int(not register)
     situ.assert_not_called()
-    assert hook.call_args.kwargs["top_k"] == 2
+    assert hook.call_args_list[0].kwargs["top_k"] == 2
+    assert hook.call_args.kwargs == {"swizzle_b": True}
     dg.moe_align_block_size.assert_called_once_with(q, layer.w13_weight, ids)
     dg.m_grouped_gemm_fp4_fp4_bf16_nt_fused.assert_called_once()
     launch = dg.m_grouped_gemm_fp4_fp4_bf16_nt_fused.call_args
@@ -258,16 +330,21 @@ def test_interleaved_fc1_feeds_nopad_in_decode_and_prefill(
         packed_situ.assert_called_once_with(bf16, None, 4.0, 25.0, packed_w13=True)
         quant.assert_called_with(activation, axis=1)
         expected = packed
+    dg.m_grouped_gemm_fp4_fp4_bf16_nt_nopad.assert_called_once()
+    nopad = dg.m_grouped_gemm_fp4_fp4_bf16_nt_nopad.call_args
+    out, sf = nopad.args[0]
+    assert nopad.args[1][0] is layer.w2_weight
+    assert nopad.args[1][1] is layer.w2_weight_scale
+    assert nopad.args[-1] is rows
+    assert nopad.kwargs["swizzle_b"]
     if prequantized:
         fc2.assert_not_called()
-        out, sf = fc2_overlap.call_args.args[0]
-        assert fc2_overlap.call_args.kwargs["layout_ready_event"] is event.return_value
+        assert nopad.kwargs["layout_ready_event"] is event.return_value
         submit.assert_called_once_with(event.return_value)
-        assert fc2_overlap.call_args.args[-1] is rows
     else:
-        fc2_overlap.assert_not_called()
-        out, sf = fc2.call_args.args[:2]
-        assert fc2.call_args.args[-1] is rows
+        fc2.assert_called_once()
+        assert "layout_ready_event" not in nopad.kwargs
+        submit.assert_not_called()
     assert out is expected[0] and sf is expected[1]
     assert out.dtype == torch.uint8 and out.shape == (2 * m, 64)
     assert (
@@ -277,6 +354,30 @@ def test_interleaved_fc1_feeds_nopad_in_decode_and_prefill(
     )
     assert gather.call_args.kwargs["input_index"].shape == ids.shape
     assert result.hidden_states.shape == x.shape
+
+
+def test_fc2_precompile_key_distinguishes_swizzled_weights():
+    kind = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_NOPAD
+    with (
+        patch.object(compile_utils, "_INITIALIZATION_DICT", {}),
+        patch.object(compile_utils, "_BUILTIN_M_LIST", [1, 16384]),
+        patch.object(compile_utils, "_ENABLE_JIT_DEEPGEMM_PRECOMPILE", True),
+        patch.object(compile_utils, "_DO_COMPILE_ALL", True),
+        patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        patch.object(
+            compile_utils, "_local_rank_compile_lock", return_value=nullcontext()
+        ),
+        patch.object(compile_utils, "_compile_deep_gemm_one_type_all") as compile_all,
+    ):
+        for options in ({}, {"swizzle_b": True}, {"swizzle_b": True}):
+            compile_utils._maybe_compile_deep_gemm_one_type_all(
+                kind, 3584, 192, 896, **options
+            )
+    assert compile_all.call_count == 2
+    plain, swizzled = compile_all.call_args_list
+    assert "swizzle_b" not in plain.kwargs and swizzled.kwargs["swizzle_b"]
+    assert plain.kwargs["m_list"] == [1, 16384]
+    assert swizzled.kwargs["m_list"] == [1, 16384, 896 * 128]
 
 
 def test_situ_warmup_and_fake_shapes(stack):
@@ -302,8 +403,17 @@ def test_situ_warmup_and_fake_shapes(stack):
     with (
         patch.object(torch, "empty", on_cpu(empty)),
         patch.object(torch, "randint", on_cpu(randint)),
+        patch.object(torch, "zeros", on_cpu(torch.zeros)),
     ):
         executor = compile_utils._BaseWarmupExecutor.create(kind, **kwargs)
+        fc2_kind = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_NOPAD
+        fc2 = compile_utils._BaseWarmupExecutor.create(
+            fc2_kind, max_m=6, n=64, k=64, num_groups=2, swizzle_b=True
+        )
+    fc2.execute(6)
+    fc2.execute(7)
+    dg.m_grouped_gemm_fp4_fp4_bf16_nt_nopad.assert_called_once()
+    assert dg.m_grouped_gemm_fp4_fp4_bf16_nt_nopad.call_args.kwargs["swizzle_b"]
     executor.execute(3)
     assert not dg.moe_align_block_size.call_args.kwargs
     dg.m_grouped_gemm_fp4_fp4_bf16_nt_fused.assert_called_once()
@@ -343,6 +453,12 @@ def test_fp4_situ_registered_op_k31_tp8_layout(m):
     assert out.dtype == torch.uint8 and sf.dtype == torch.uint16
     assert counts.shape == (896,)
     assert ids.shape == inverse.shape == (16 * m,)
+    w2 = meta(896, 3584, 192, dtype=torch.uint8)
+    sfb = meta(896, 6, 3584, dtype=torch.uint16).transpose(1, 2)
+    result = meta(16 * m, 3584, dtype=torch.bfloat16)
+    torch.ops.sglang.grouped_gemm_nt_f4f4bf16_nopad(
+        out, sf, w2, sfb, None, result, ids, counts, swizzle_b=True
+    )
 
 
 def test_empty_situ_batch_skips_launch(stack):
