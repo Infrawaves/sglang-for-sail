@@ -2143,6 +2143,14 @@ def _prefetch_shared_weights(attn, rows: int) -> None:
         stream.prefetch(attn._shared_weight_slot)
 
 
+def _interleaved_gemm(x: torch.Tensor, weight: torch.Tensor, cp_size: int) -> torch.Tensor:
+    from deep_gemm import bf16_gemm_nt_interleaved
+
+    out = x.new_empty((x.shape[0], weight.shape[0]))
+    bf16_gemm_nt_interleaved(x, weight, out, cp_size)
+    return out
+
+
 class KimiK3DeltaAttention(nn.Module):
     """KDA attention; optional full-rank gate."""
 
@@ -2733,7 +2741,10 @@ class KimiK3DeltaAttention(nn.Module):
         self._kda_fused_decode_ready = True
 
     def forward_qkvbfg_fused(
-        self, hidden_states: torch.Tensor, defer_f_b: bool = False
+        self,
+        hidden_states: torch.Tensor,
+        defer_f_b: bool = False,
+        interleave_cp_size: int = 1,
     ):
         if self.use_full_rank_gate:
             if self._bfa_scale is not None and hidden_states.dtype == torch.bfloat16:
@@ -2765,7 +2776,11 @@ class KimiK3DeltaAttention(nn.Module):
                 from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm as gemm
 
                 if self.use_fused_input_projection:
-                    fused_states = gemm(hidden_states, w)
+                    fused_states = (
+                        _interleaved_gemm(hidden_states, w, interleave_cp_size)
+                        if interleave_cp_size > 1
+                        else gemm(hidden_states, w)
+                    )
                     qkv_end, qkvg_end = self.split_sizes[0], sum(self.split_sizes)
                     f_a_end = qkvg_end + n_fa
                     qkv = fused_states[..., :qkv_end]
@@ -2794,7 +2809,8 @@ class KimiK3DeltaAttention(nn.Module):
                     return qkv, beta, forget_gate, g_proj_states
 
                 if (
-                    self._bfa_alt_stream is not None
+                    interleave_cp_size == 1
+                    and self._bfa_alt_stream is not None
                     and get_is_capture_mode()
                     and 0 < hidden_states.shape[0] <= self._bfa_bs_limit
                 ):
@@ -2818,9 +2834,15 @@ class KimiK3DeltaAttention(nn.Module):
                     cur.wait_stream(alt)
                     return qkv, beta, forget_gate, g_proj_states
 
-                fused_states, _ = self.fused_qkvg_proj(hidden_states)
+                if interleave_cp_size > 1:
+                    fused_states = _interleaved_gemm(
+                        hidden_states, self.fused_qkvg_proj.weight, interleave_cp_size
+                    )
+                    bfa = _interleaved_gemm(hidden_states, w, interleave_cp_size)
+                else:
+                    fused_states, _ = self.fused_qkvg_proj(hidden_states)
+                    bfa = gemm(hidden_states, w)
                 qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
-                bfa = gemm(hidden_states, w)
                 forget_gate = (
                     bfa[..., :n_fa]
                     if defer_f_b
@@ -2841,6 +2863,28 @@ class KimiK3DeltaAttention(nn.Module):
             )
         return qkv, beta, forget_gate, g_proj_states
 
+    def _can_project_rank_major(self, x: torch.Tensor) -> bool:
+        if (
+            not self.use_full_rank_gate
+            or self._bfa_w is None
+            or self._bfa_scale is not None
+        ):
+            return False
+
+        from sglang.srt.layers.quantization.unquant import (
+            UnquantizedLinearMethod,
+            should_use_ppu_bf16_dense,
+        )
+
+        if not should_use_ppu_bf16_dense(x, self._bfa_w):
+            return False
+        if self.use_fused_input_projection:
+            return True
+        qkvg = self.fused_qkvg_proj
+        if not isinstance(qkvg.quant_method, UnquantizedLinearMethod):
+            return False
+        return should_use_ppu_bf16_dense(x, qkvg.weight)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -2851,9 +2895,23 @@ class KimiK3DeltaAttention(nn.Module):
         # Under interleave prefill CP the boundary hands the CP shards
         # gathered rank-major; the recurrence needs sequence order.
         gathered_rows = hidden_states.shape[0]
-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
-        # Match the padded shard that MoE sees after CP reduce-scatter.
-        cp_size = get_parallel().attn_cp_size if is_interleave_extend(forward_batch) else 1
+        cp_size = (
+            get_parallel().attn_cp_size if is_interleave_extend(forward_batch) else 1
+        )
+        meta = forward_batch.attn_cp_metadata
+        # The fused store handles regular CP shards, not padding or indexed gathers.
+        regular_cp = (
+            cp_size > 1
+            and meta.gather_index is None
+            and meta.total_seq_lens == gathered_rows
+        )
+        interleave_cp_size = (
+            cp_size if regular_cp and self._can_project_rank_major(hidden_states) else 1
+        )
+        if interleave_cp_size == 1:
+            hidden_states = cp_interleave_to_sequence_order(
+                hidden_states, forward_batch
+            )
         _prefetch_shared_weights(self, gathered_rows // cp_size)
 
         defer_f_b = (
@@ -2861,7 +2919,9 @@ class KimiK3DeltaAttention(nn.Module):
         )
         if self.do_fuse_qkvbfg or self.use_full_rank_gate:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
-                hidden_states, defer_f_b=defer_f_b
+                hidden_states,
+                defer_f_b=defer_f_b,
+                interleave_cp_size=interleave_cp_size,
             )
         else:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg(
