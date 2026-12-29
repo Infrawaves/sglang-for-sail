@@ -135,7 +135,7 @@ def _try_ppu_kda_conv4(
     tokens, channels = x.shape
     batch = len(seq_lens_cpu)
     # Below these measured crossover points the generic launch is cheaper.
-    if not batch or tokens < (8 if batch == 1 else 128):
+    if tokens < (8 if batch == 1 else 128):
         return None
     if not (
         x.dtype == states.dtype == torch.bfloat16
@@ -145,12 +145,8 @@ def _try_ppu_kda_conv4(
         and weight.is_contiguous()
         and states.shape[1:] == (3, channels)
         and states.is_contiguous()
+        # The launch grid uses host lengths; padded batches can have more device rows.
         and query_start_loc.numel() == batch + 1
-        and indices.numel() >= batch
-        and initial.numel() >= batch
-        and indices.is_contiguous()
-        and initial.is_contiguous()
-        and query_start_loc.is_contiguous()
     ):
         return None
 
