@@ -25,6 +25,7 @@ from sglang.srt.layers.layer_boundary.construction import (
 from sglang.srt.layers.layer_boundary.contracts import (
     EdgeContract,
     ExitRows,
+    GatheringReadFusion,
     InputContract,
     OutputContract,
     ProducerReduction,
@@ -344,6 +345,7 @@ class StageDeclaration:
             take-back. Requires a complete sparse output; every other path
             keeps the gathered-rows output.
         gathers_cp_input: Whether FFN compute owns the CP input gather.
+        gathering_read_fusions: Local read and gather kernels for this stage.
         attn_tp_gather: Optional implementation of the gather over attention
             TP that brings rows into this stage: at its own entry, or at its
             producer's exit, which runs its consumer's gather. Given this rank's
@@ -382,6 +384,7 @@ class StageDeclaration:
     output_on_cp_shards: bool = False
     gathers_cp_input: bool = False
     attn_tp_gather: Optional[Callable] = None
+    gathering_read_fusions: tuple[GatheringReadFusion, ...] = ()
     sum_impl: Optional[SumImplementation] = None
     row_transport: Optional[RowTransport] = None
     sequence_parallel: bool = False
@@ -491,6 +494,7 @@ def declare_attn(
     output_transform=None,
     tp_group=SumGroup.ATTN_TP,
     attn_tp_gather=None,
+    gathering_read_fusions=(),
     in_token_order=False,
     sum_impl=None,
     row_transport=None,
@@ -511,6 +515,7 @@ def declare_attn(
         tp_group: Head partition; ATTN_TP by default, TP for full-TP consumers.
         attn_tp_gather: Implementation of the gather over attention TP into
             this stage, tried before the boundary's own (see StageDeclaration).
+        gathering_read_fusions: Stage kernels that read and gather in one step.
         in_token_order: Compute scans the whole sequence in token order. On a
             CP extend its input is gathered into that order, and the next
             stage's input completes the sum and takes this rank's shard back.
@@ -537,6 +542,7 @@ def declare_attn(
         gathers_attn_tp_input=gathers_attn_tp_input,
         tp_group=tp_group,
         attn_tp_gather=attn_tp_gather,
+        gathering_read_fusions=gathering_read_fusions,
         in_token_order=in_token_order,
         sum_impl=sum_impl,
         row_transport=row_transport,

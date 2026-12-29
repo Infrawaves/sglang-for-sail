@@ -43,7 +43,11 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateList,
     AuxHiddenStatePacker,
 )
-from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective
+from sglang.srt.layers.communication import (
+    k3_ar_fusion,
+    k3_sp_collective,
+    k3_sp_gemm_fusion,
+)
 from sglang.srt.layers.communication.k3_shared_weight_stream import (
     WEIGHT_STREAM_OFF,
     WEIGHT_STREAM_ON,
@@ -72,10 +76,12 @@ from sglang.srt.layers.layer_boundary import (
     BatchVariant,
     ReadoutFusion,
     SumGroup,
+    TokenAxis,
     append_stages,
     declare_attn,
     declare_ffn,
 )
+from sglang.srt.layers.layer_boundary.contracts import GatheringReadFusion
 from sglang.srt.layers.layer_boundary.residual import LayerResidualOps
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
@@ -2775,12 +2781,15 @@ class KimiK3DeltaAttention(nn.Module):
                 n_fa, n_b = self._bfa_fa_size, self._bfa_b_size
                 from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm as gemm
 
+                # Try fuse allgather and qkv_projection
+                fused_states = k3_sp_gemm_fusion.fused_qkv_projection(hidden_states)
                 if self.use_fused_input_projection:
-                    fused_states = (
-                        _interleaved_gemm(hidden_states, w, interleave_cp_size)
-                        if interleave_cp_size > 1
-                        else gemm(hidden_states, w)
-                    )
+                    if fused_states is None:
+                        fused_states = (
+                            _interleaved_gemm(hidden_states, w, interleave_cp_size)
+                            if interleave_cp_size > 1
+                            else gemm(hidden_states, w)
+                        )
                     qkv_end, qkvg_end = self.split_sizes[0], sum(self.split_sizes)
                     f_a_end = qkvg_end + n_fa
                     qkv = fused_states[..., :qkv_end]
@@ -2809,7 +2818,8 @@ class KimiK3DeltaAttention(nn.Module):
                     return qkv, beta, forget_gate, g_proj_states
 
                 if (
-                    interleave_cp_size == 1
+                    fused_states is None
+                    and interleave_cp_size == 1
                     and self._bfa_alt_stream is not None
                     and get_is_capture_mode()
                     and 0 < hidden_states.shape[0] <= self._bfa_bs_limit
@@ -2834,14 +2844,21 @@ class KimiK3DeltaAttention(nn.Module):
                     cur.wait_stream(alt)
                     return qkv, beta, forget_gate, g_proj_states
 
-                if interleave_cp_size > 1:
-                    fused_states = _interleaved_gemm(
-                        hidden_states, self.fused_qkvg_proj.weight, interleave_cp_size
-                    )
-                    bfa = _interleaved_gemm(hidden_states, w, interleave_cp_size)
-                else:
-                    fused_states, _ = self.fused_qkvg_proj(hidden_states)
-                    bfa = gemm(hidden_states, w)
+                if fused_states is None:
+                    if interleave_cp_size > 1:
+                        fused_states = _interleaved_gemm(
+                            hidden_states,
+                            self.fused_qkvg_proj.weight,
+                            interleave_cp_size,
+                        )
+                    else:
+                        fused_states, _ = self.fused_qkvg_proj(hidden_states)
+                # The tail projection still reads rank-major rows under CP.
+                bfa = (
+                    _interleaved_gemm(hidden_states, w, interleave_cp_size)
+                    if interleave_cp_size > 1
+                    else gemm(hidden_states, w)
+                )
                 qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
                 forget_gate = (
                     bfa[..., :n_fa]
@@ -2899,15 +2916,22 @@ class KimiK3DeltaAttention(nn.Module):
             get_parallel().attn_cp_size if is_interleave_extend(forward_batch) else 1
         )
         meta = forward_batch.attn_cp_metadata
-        # The fused store handles regular CP shards, not padding or indexed gathers.
-        regular_cp = (
-            cp_size > 1
-            and meta.gather_index is None
-            and meta.total_seq_lens == gathered_rows
-        )
-        interleave_cp_size = (
-            cp_size if regular_cp and self._can_project_rank_major(hidden_states) else 1
-        )
+        # AG projected all physical CP rows in sequence order. Tail padding
+        # can be trimmed after all projections have consumed the packed input.
+        projected_rows = gathered_rows
+        interleave_cp_size = 1
+        if cp_size > 1 and meta.gather_index is None:
+            if k3_sp_gemm_fusion.fused_qkv_projection(hidden_states) is not None:
+                interleave_cp_size = cp_size
+                projected_rows = (
+                    meta.graph_num_tokens
+                    if meta.graph_num_tokens is not None
+                    else meta.total_seq_lens
+                )
+            elif meta.total_seq_lens == gathered_rows and self._can_project_rank_major(
+                hidden_states
+            ):
+                interleave_cp_size = cp_size
         if interleave_cp_size == 1:
             hidden_states = cp_interleave_to_sequence_order(
                 hidden_states, forward_batch
@@ -2927,6 +2951,12 @@ class KimiK3DeltaAttention(nn.Module):
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg(
                 hidden_states
             )
+
+        if projected_rows != gathered_rows:
+            mixed_qkv = mixed_qkv[:projected_rows]
+            beta = beta[:projected_rows]
+            forget_gate = forget_gate[:projected_rows]
+            g_proj_states = g_proj_states[:projected_rows]
 
         if not forward_batch.logical_forward_mode.is_decode():
             forget_gate = forget_gate.unflatten(-1, (-1, self.head_dim))
@@ -3162,6 +3192,12 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             param.materialize(tuple(loaded_weight.shape), dtype=loaded_weight.dtype)
         param.data.copy_(loaded_weight)
 
+    def prepare_qkv_latent(self, hidden_states, forward_batch):
+        fused = k3_sp_gemm_fusion.fused_qkv_projection(hidden_states)
+        if fused is not None:
+            return fused
+        return super().prepare_qkv_latent(hidden_states, forward_batch)
+
     def dispatch_attn_forward_method(self, forward_batch) -> AttnForwardMethod:
         method = super().dispatch_attn_forward_method(forward_batch)
         if getattr(self, "_kimi_split_gguf_kv_b", False):
@@ -3244,10 +3280,18 @@ def _fuses_attn_all_reduce(config: KimiLinearConfig) -> bool:
     )
 
 
+def _ag_gemm_enabled():
+    return (
+        _is_sail
+        and envs.SGLANG_K3_SP_GEMM_FUSION.get()
+        and envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.get()
+    )
+
+
 def _carries_bank_slices(config: KimiLinearConfig, sp_collective: bool) -> bool:
     """Whether consecutive SP-MoE layers keep the stream and the
     attention-residual bank on each rank's attention-TP shard of the rows
-    (SGLANG_K3_SP_ATTN_RES): each layer reads its attention input there, then
+    (SP attention residuals or PPU AG + GEMM): each layer reads locally, then
     gathers what it read. DSpark gathers the pre-norm mixture at its capture
     layers, but other aux-capture and pipeline paths need the whole bank;
     this is decided at construction. Nor can a
@@ -3257,8 +3301,10 @@ def _carries_bank_slices(config: KimiLinearConfig, sp_collective: bool) -> bool:
     if not (
         _shards_moe_rows()
         and config.attn_res_block_size is not None
-        and sp_collective
-        and envs.SGLANG_K3_SP_ATTN_RES.get()
+        and (
+            (sp_collective and envs.SGLANG_K3_SP_ATTN_RES.get())
+            or (_ag_gemm_enabled() and get_parallel().attn_cp_size == 1)
+        )
         and get_parallel().pp_size == 1
     ):
         return False
@@ -3291,6 +3337,7 @@ def _stage_facts(
     *,
     sp_collective: bool,
     bank: Optional[LayerResidualOps] = None,
+    gathering_read_fusions=(),
 ):
     """The attention and FFN stages the K3 layer at ``layer_idx`` declares:
     the model's shared declaration function (see make_layers), which the
@@ -3311,6 +3358,7 @@ def _stage_facts(
             )
         attn_ops = dict(
             read=bank.attn_readout,
+            gathering_read_fusions=gathering_read_fusions,
             update=bank.attn_update,
             # The rows an SP-MoE layer left on each rank's shard are
             # gathered in K3's tuned all-gather when it takes the batch:
@@ -3380,6 +3428,7 @@ class KimiK3DecoderLayer(nn.Module):
         prefix: str = "",
         alt_streams: Optional[List[torch.cuda.Stream]] = None,
         attn_bank: Optional[AttnBank] = None,
+        ag_gemm_manager=None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -3472,7 +3521,28 @@ class KimiK3DecoderLayer(nn.Module):
             )
 
         self._ffn_writes_stream = _latent_moe_writes_stream(config, layer_idx)
+        self._init_gemm_fusion(ag_gemm_manager)
         self._declare_stages(config, layer_idx, attn_bank)
+
+    _fused_attn_input_gather = None
+
+    def _init_gemm_fusion(self, manager):
+        if manager is None:
+            return
+        attn = self.self_attn
+        is_kda = isinstance(attn, KimiK3DeltaAttention)
+        if is_kda:
+            if not attn.use_full_rank_gate:
+                return
+        elif (
+            manager.token_axis is TokenAxis.ATTN_CP
+            or attn.q_lora_rank is None
+            or not hasattr(attn, "fused_qkv_a_proj_with_mqa")
+        ):
+            return
+        self._fused_attn_input_gather = k3_sp_gemm_fusion.FusedAttnInputGather(
+            manager, attn, is_kda=is_kda
+        )
 
     def _declare_stages(self, config, layer_idx, attn_bank):
         """Declare this layer's attention and FFN stages as _stage_facts gives
@@ -3480,8 +3550,10 @@ class KimiK3DecoderLayer(nn.Module):
         K3 supplies for the bank path."""
         sp_collective = k3_sp_collective.enabled()
         bank = None
+        gathering_read_fusions = ()
         if self.use_attn_residuals:
-            bank = AttnBankState(
+            gather = self._fused_attn_input_gather
+            bank_state = AttnBankState(
                 attn_bank,
                 self.self_attention_res_proj,
                 self.self_attention_res_norm,
@@ -3493,9 +3565,22 @@ class KimiK3DecoderLayer(nn.Module):
                 and sp_collective
                 and envs.SGLANG_K3_SP_ATTN_RES.get(),
                 reads_slices=_carries_bank_slices(config, sp_collective),
-            ).residual_ops()
+                fused_attn_input_gather=gather,
+            )
+            bank = bank_state.residual_ops()
+            if gather is not None:
+                gathering_read_fusions = (
+                    GatheringReadFusion(
+                        gathers_over=gather.manager.token_axis,
+                        run=bank_state.read_and_gather_attn_input_into_fused_projection,
+                    ),
+                )
         attn, ffn = _stage_facts(
-            config, layer_idx, sp_collective=sp_collective, bank=bank
+            config,
+            layer_idx,
+            sp_collective=sp_collective,
+            bank=bank,
+            gathering_read_fusions=gathering_read_fusions,
         )
         self.attn_boundary, self.ffn_boundary = append_stages(
             (attn, self.input_layernorm),
@@ -3575,11 +3660,25 @@ class KimiK3DecoderLayer(nn.Module):
             variant=variant,
             capture_gathered=capture_gathered,
         )
+        gather = self._fused_attn_input_gather
         if shard is not None:
-            hidden_states = shard.all_gather(hidden_states)
-        hidden_states = self._run_self_attn(
-            hidden_states, positions, forward_batch, zero_allocator
-        )
+            projection = (
+                gather.prepare(hidden_states, forward_batch)
+                if gather is not None and shard.num_tokens == shard.padded_size
+                else None
+            )
+            if projection is None:
+                hidden_states = shard.all_gather(hidden_states)
+            else:
+                projection.local_input.copy_(hidden_states)
+                hidden_states = gather.gather(projection)
+        try:
+            hidden_states = self._run_self_attn(
+                hidden_states, positions, forward_batch, zero_allocator
+            )
+        finally:
+            if gather is not None:
+                k3_sp_gemm_fusion.clear_fused_qkv_projection()
         if shard is not None:
             hidden_states = shard.reduce_scatter(hidden_states)
         hidden_states = self.attn_boundary.finish(
@@ -3678,6 +3777,7 @@ class KimiK3LinearModel(nn.Module):
         # stage declarations depend on: settled once, before any is built.
         sp_collective = k3_sp_collective.enabled()
         self.carries_bank_slices = _carries_bank_slices(config, sp_collective)
+        self.ag_gemm_manager = self._make_ag_gemm_manager()
 
         if self.pp_group.is_first_rank:
             embedding_quant_config = (
@@ -3754,12 +3854,38 @@ class KimiK3LinearModel(nn.Module):
                 prefix=prefix,
                 alt_streams=self.alt_streams,
                 attn_bank=self.attn_bank,
+                ag_gemm_manager=self.ag_gemm_manager,
             ),
             prefix=f"{prefix}.layers",
             final_read=self._final_read if self.pp_group.is_last_rank else None,
             stage_facts=lambda idx: _stage_facts(
                 config, idx, sp_collective=sp_collective
             ),
+        )
+
+    def _make_ag_gemm_manager(self):
+        if not _ag_gemm_enabled():
+            return None
+        from sglang.srt.layers.attn_residual import _use_sm8x_fused
+
+        parallel = get_parallel()
+        if parallel.enable_cp_tp_group_sharing and parallel.attn_cp_size > 1:
+            group, axis = parallel.attn_cp_group, TokenAxis.ATTN_CP
+        elif self._tp_sp:
+            group, axis = parallel.tp_group, TokenAxis.ATTN_TP
+        elif self.carries_bank_slices:
+            group, axis = parallel.attn_tp_group, TokenAxis.ATTN_TP
+        else:
+            return None
+        if group.world_size not in (2, 4, 8):
+            return None
+        if not self._tp_sp and (
+            self.config.attn_res_block_size is None
+            or not _use_sm8x_fused(self.config.hidden_size)
+        ):
+            return None
+        return k3_sp_gemm_fusion.K3SPAgGemmFusionManager(
+            group, axis, self.config.hidden_size
         )
 
     def forward(
@@ -4163,6 +4289,10 @@ class KimiK3LinearForCausalLM(nn.Module):
             kv_cache_device=kv_cache_device,
             create_chunked_prefix_cache_kv_indices_fn=create_chunked_prefix_cache_kv_indices_fn,
         )
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        if self.model.ag_gemm_manager is not None:
+            self.model.ag_gemm_manager.prepare()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         use_full_rank_gate = bool(
@@ -4708,6 +4838,10 @@ class KimiK3ForConditionalGeneration(nn.Module):
         # Delegate so DummyModelLoader's post-load hook reaches the LM tower.
         if self.language_model is not None:
             self.language_model.post_load_weights()
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        if self.language_model is not None:
+            self.language_model.prepare_before_cuda_graph_capture(model_runner)
 
     def precompile_kernels_after_loading(self) -> None:
         if self.config.language_only:

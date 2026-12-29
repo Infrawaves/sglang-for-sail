@@ -1,0 +1,195 @@
+{
+  "schema_version": 1,
+  "match": {
+    "device_name": "ZW-M890P",
+    "world_size": 8,
+    "k": 7168,
+    "n": 6144,
+    "dtype": "bfloat16"
+  },
+  "selection": {
+    "rule": "floor_m",
+    "fallback": "baseline"
+  },
+  "source": {
+    "device": "ZW-M890P",
+    "gpus_per_node": 8,
+    "consumer": "KDA fused_qkvg_proj",
+    "note": "B02 CP8. AttnResidual and KDA tail included. PCCL + DeepGEMM interleaved vs TwoStage CE. Use CE only when faster in both runs. DeepGEMM selects the math tile."
+  },
+  "validation": {
+    "shared_workspace_gpu_validated": true,
+    "note": "Changed inputs and replayed all three CUDA graphs per path on every rank."
+  },
+  "configs": {
+    "512": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        310.295,
+        310.134
+      ],
+      "fused_us": [
+        248.591,
+        274.63
+      ]
+    },
+    "1024": {
+      "mode": "baseline",
+      "enabled": true,
+      "status": "native_baseline",
+      "baseline_us": [
+        419.461,
+        418.128
+      ],
+      "fused_us": [
+        523.278,
+        519.459
+      ]
+    },
+    "2048": {
+      "mode": "baseline",
+      "enabled": true,
+      "status": "native_baseline",
+      "baseline_us": [
+        659.251,
+        657.941
+      ],
+      "fused_us": [
+        807.888,
+        804.943
+      ]
+    },
+    "3072": {
+      "mode": "baseline",
+      "enabled": true,
+      "status": "native_baseline",
+      "baseline_us": [
+        995.601,
+        994.799
+      ],
+      "fused_us": [
+        1068.534,
+        1083.721
+      ]
+    },
+    "4096": {
+      "mode": "baseline",
+      "enabled": true,
+      "status": "native_baseline",
+      "baseline_us": [
+        1227.023,
+        1226.488
+      ],
+      "fused_us": [
+        1337.195,
+        1356.474
+      ]
+    },
+    "6144": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        1798.481,
+        1841.772
+      ],
+      "fused_us": [
+        1699.843,
+        1783.301
+      ]
+    },
+    "8192": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        2370.904,
+        2442.847
+      ],
+      "fused_us": [
+        2212.314,
+        2333.049
+      ]
+    },
+    "8200": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        2470.469,
+        2550.952
+      ],
+      "fused_us": [
+        2343.126,
+        2419.422
+      ]
+    },
+    "10240": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        3029.362,
+        3064.271
+      ],
+      "fused_us": [
+        2751.9,
+        2816.335
+      ]
+    },
+    "12288": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        3589.098,
+        3645.214
+      ],
+      "fused_us": [
+        3345.057,
+        3380.421
+      ]
+    },
+    "14336": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        4191.543,
+        4234.485
+      ],
+      "fused_us": [
+        3935.552,
+        3904.939
+      ]
+    },
+    "16000": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        4714.439,
+        4758.032
+      ],
+      "fused_us": [
+        4422.697,
+        4436.027
+      ]
+    },
+    "16384": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        4784.752,
+        4827.062
+      ],
+      "fused_us": [
+        4531.184,
+        4570.272
+      ]
+    }
+  }
+}

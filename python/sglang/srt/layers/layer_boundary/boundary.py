@@ -25,6 +25,7 @@ from sglang.srt.layers.layer_boundary.contracts import (
     EdgeContract,
     EntryPath,
     FfnInputFusion,
+    GatheringReadFusion,
     InputContract,
     OutputContract,
 )
@@ -224,6 +225,7 @@ def bind_entry(
     enters_stack: bool = False,
     attn_input_adapter: Optional[Callable] = None,
     attn_tp_gather: Optional[Callable] = None,
+    gathering_read_fusions: Tuple[GatheringReadFusion, ...] = (),
 ) -> EntryPath:
     """Bind the consumer half of an edge at construction time.
 
@@ -236,6 +238,7 @@ def bind_entry(
         attn_input_adapter: Hands an attention its input once it is on its rows.
         attn_tp_gather: The stage's implementation of a gather over attention
             TP, tried before the default one.
+        gathering_read_fusions: Stage kernels tried before the read's own gather.
 
     Returns:
         An EntryPath whose prepare accepts the actual update from the stream.
@@ -264,6 +267,7 @@ def bind_entry(
         enters_stack=enters_stack,
         attn_input_adapter=attn_input_adapter,
         attn_tp_gather=attn_tp_gather,
+        gathering_read_fusions=gathering_read_fusions,
     )
 
 
@@ -277,6 +281,7 @@ def _bind_entry_path(
     enters_stack: bool = False,
     attn_input_adapter: Optional[Callable] = None,
     attn_tp_gather: Optional[Callable] = None,
+    gathering_read_fusions: Tuple[GatheringReadFusion, ...] = (),
 ) -> EntryPath:
     """The consumer's half of ``edge``, chosen from the edge's declarations and
     the producer's update: what a value carries for a batch (a sum or a handoff
@@ -301,6 +306,7 @@ def _bind_entry_path(
         cp_moves=cp_moves,
         enters_stack=enters_stack,
         attn_tp_gather=attn_tp_gather,
+        gathering_read_fusions=gathering_read_fusions,
         arrives_written=edge.arrives_written,
     )
     completed_step = None
@@ -315,6 +321,8 @@ def _bind_entry_path(
             residual_joins_sum=False,
             cp_moves=cp_moves,
             enters_stack=enters_stack,
+            gathering_read_fusions=gathering_read_fusions,
+            arrives_written=edge.arrives_written,
         ).step
     # A written stream entering the first physical layer must not run enter
     # again (e.g. MHC expansion). Both alternatives are bound at construction.
@@ -330,6 +338,8 @@ def _bind_entry_path(
             residual_joins_sum=edge.residual_joins_sum,
             cp_moves=cp_moves,
             enters_stack=False,
+            gathering_read_fusions=gathering_read_fusions,
+            arrives_written=edge.arrives_written,
         ).step
     preserves_residual = None
     if (
@@ -437,6 +447,7 @@ def _select_entry_step(
     cp_moves: Optional[CpMoves],
     enters_stack: bool,
     attn_tp_gather: Optional[Callable] = None,
+    gathering_read_fusions: Tuple[GatheringReadFusion, ...] = (),
     arrives_written: bool = False,
 ) -> EntryStep:
     """The steps into a stage for a value that is complete or owes the sum its
@@ -496,6 +507,8 @@ def _select_entry_step(
             residual_joins_sum=False,
             cp_moves=cp_moves,
             enters_stack=enters_stack,
+            gathering_read_fusions=gathering_read_fusions,
+            arrives_written=arrives_written,
         )
         return inner._replace(
             step=partial(_move_before_read, move=move, read_step=inner.step)
@@ -560,6 +573,18 @@ def _select_entry_step(
                 read=read,
             )
         )
+    stage_gathers = ()
+    if (
+        gathering_read_fusions
+        and read.bind is None
+        and produced.transform is None
+        and (is_plain_add or arrives_written)
+    ):
+        stage_gathers = tuple(
+            fusion.run
+            for fusion in gathering_read_fusions
+            if gathered == {fusion.gathers_over}
+        )
     if gathered == {TokenAxis.ATTN_CP}:
         # Each CP rank completes its own chunk, then the CP moves gather them.
         if cp_moves is None:
@@ -578,6 +603,19 @@ def _select_entry_step(
         if need.in_token_order:
             # The stage scans the whole sequence: gather it in token order.
             return EntryStep(on_chunk, input_move=cp_gather_in_token_order)
+        if (
+            stage_gathers
+            and cp_moves.gather is _then_attn_cp_gather
+            and owes is None
+            and residual == residual_to == produced.layout
+        ):
+            on_chunk = partial(
+                _update_read,
+                pre_move=None,
+                enters_stack=enters_stack,
+                read=read,
+                stage_gathers=stage_gathers,
+            )
         return EntryStep(partial(cp_moves.gather, gather=on_chunk))
     if gathered == {TokenAxis.ATTN_TP}:
         # A complete input on each rank's slice, gathered over attention TP
@@ -594,6 +632,7 @@ def _select_entry_step(
                 pre_move=None,
                 enters_stack=enters_stack,
                 read=read,
+                stage_gathers=stage_gathers,
                 read_gathers=(
                     read.gathering_reads
                     if read.bind is None and (is_plain_add or arrives_written)

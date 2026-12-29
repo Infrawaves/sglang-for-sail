@@ -187,6 +187,13 @@ class FfnInputFusion(msgspec.Struct, frozen=True):
     preserves_residual: Optional[Callable] = None
 
 
+class GatheringReadFusion(msgspec.Struct, frozen=True):
+    """Read a local shard and gather it for this stage, or decline before writing."""
+
+    gathers_over: TokenAxis
+    run: Callable
+
+
 class ReadoutFusion(msgspec.Struct, frozen=True):
     """A kernel a stage's read supplies (its ``completing_fusions``) that
     completes the input's sum and producer update before the consumer read.
