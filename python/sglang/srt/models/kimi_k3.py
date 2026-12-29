@@ -20,6 +20,10 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
+from sglang.kernels.ops.layernorm.k3_kda_norm import (
+    can_use_kda_norm_interleave,
+    kimi_k3_kda_norm_interleave,
+)
 from sglang.srt.configs.kimi_k3 import KimiK3Config
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.distributed import (
@@ -2921,7 +2925,9 @@ class KimiK3DeltaAttention(nn.Module):
         # can be trimmed after all projections have consumed the packed input.
         projected_rows = gathered_rows
         interleave_cp_size = 1
+        regular_cp = False
         if cp_size > 1 and meta.gather_index is None:
+            regular_cp = meta.total_seq_lens == gathered_rows
             if k3_sp_gemm_fusion.fused_qkv_projection(hidden_states) is not None:
                 interleave_cp_size = cp_size
                 projected_rows = (
@@ -2929,9 +2935,7 @@ class KimiK3DeltaAttention(nn.Module):
                     if meta.graph_num_tokens is not None
                     else meta.total_seq_lens
                 )
-            elif meta.total_seq_lens == gathered_rows and self._can_project_rank_major(
-                hidden_states
-            ):
+            elif regular_cp and self._can_project_rank_major(hidden_states):
                 interleave_cp_size = cp_size
         if interleave_cp_size == 1:
             hidden_states = cp_interleave_to_sequence_order(
@@ -2991,15 +2995,29 @@ class KimiK3DeltaAttention(nn.Module):
             fused_onorm = self.attn._k3_onorm_consumed
         if defer_f_b:
             self.attn._k3_deferred_f_b = False
-        if not fused_onorm:
-            norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
-            core_attn_out = self.o_norm(core_attn_out, norm_gate)
-        core_attn_out = core_attn_out.squeeze(0).flatten(-2)
-        # Back to the boundary's interleave rows before o_proj, whose input is
-        # narrower than its output; o_proj is row-wise.
-        core_attn_out = cp_sequence_to_interleave_order(
-            core_attn_out, forward_batch, gathered_rows
-        )
+        if (
+            _is_sail
+            and regular_cp
+            and not fused_onorm
+            and can_use_kda_norm_interleave(
+                core_attn_out, g_proj_states, self.o_norm.weight
+            )
+        ):
+            core_attn_out = kimi_k3_kda_norm_interleave(
+                core_attn_out.squeeze(0).flatten(-2),
+                g_proj_states,
+                self.o_norm.weight,
+                cp_size=cp_size,
+                eps=self.o_norm.eps,
+            )
+        else:
+            if not fused_onorm:
+                norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
+                # The Triton norm reads dense heads even when the gate is strided.
+                core_attn_out = self.o_norm(core_attn_out.contiguous(), norm_gate)
+            core_attn_out = cp_sequence_to_interleave_order(
+                core_attn_out.squeeze(0).flatten(-2), forward_batch, gathered_rows
+            )
         if self.all_reduce_fusion:
             out = _k3_symm_o_proj_out(self.o_proj, core_attn_out)
             partial, _ = self.o_proj(core_attn_out, output_tensor=out)

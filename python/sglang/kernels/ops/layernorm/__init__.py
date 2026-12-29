@@ -8,6 +8,15 @@ from sglang.kernels.spec import (
     KernelSpec,
 )
 
+register_kernel(
+    KernelSpec(
+        op="layernorm.kimi_k3_kda_norm_interleave",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.layernorm.k3_kda_norm:kimi_k3_kda_norm_interleave",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 # Triton / TileLang kernels migrated from srt/layers top-level strays
 # (RFC #29630, Phase 2.5); registered for inventory.
 _PHASE25_KERNELS = [
