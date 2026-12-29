@@ -19,7 +19,7 @@
 # aggregate_stream_torch is the eager reference (tests and the
 # H % _BLOCK_H != 0 shape fallback of aggregate_stream).
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 import triton
@@ -28,6 +28,9 @@ import triton.language as tl
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.utils import is_cuda, is_hip, is_npu, is_sail
+
+if TYPE_CHECKING:
+    from sglang.kernels.ops.attention.attn_res import SM8xInvRMSCache
 
 _BLOCK_H: int = 1024  # H = 7168 = 7 x 1024
 _MAX_ROWS: int = 16  # next_pow2(8 + 1), K3 has <= 8 snapshots
@@ -131,41 +134,6 @@ def _aggregate_fast(
         write_prefix=write_bank_row,
     )
     return out
-
-
-def _aggregate_sm8x(
-    prefix_sum: torch.Tensor,
-    bank: torch.Tensor,
-    nvb: int,
-    score_proj: ReplicatedLinear,
-    score_norm: RMSNorm,
-    out_norm: RMSNorm,
-    delta: Optional[torch.Tensor] = None,
-    write_bank_row: bool = False,
-    out: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused SM80/SM89 aggregate returning ``(normed, prefix)``.
-
-    The optional pending addition is rounded and written to a newly allocated
-    prefix buffer by this kernel. This preserves input aliasing while avoiding
-    a separate prefix-add or copy launch.
-    """
-    assert score_norm.variance_epsilon == out_norm.variance_epsilon
-    assert prefix_sum.is_contiguous() and bank.is_contiguous()
-    assert delta is None or delta.is_contiguous()
-    from sglang.kernels.ops.attention.attn_res import attn_res_fused_sm8x
-
-    return attn_res_fused_sm8x(
-        prefix_sum,
-        bank,
-        nvb,
-        get_cw(score_proj, score_norm, dtype=torch.bfloat16),
-        out_norm.weight,
-        score_norm.variance_epsilon,
-        delta=delta,
-        write_bank_row=write_bank_row,
-        out=out,
-    )
 
 
 # ---- Kernel 1: per-row scoring (2D grid [T, NVB+1]) -------------------------
@@ -461,8 +429,7 @@ def _aggregate(
     """Single aggregation point: score → softmax → mix → norm.
 
     The caller handles non-write nvb == 0 (layer 0: just out_norm(prefix_sum)).
-    Specialized paths can snapshot ``prefix_sum`` into ``bank[:, nvb, :]`` in
-    the same launch; the SM8x path also handles an initial nvb == 0 snapshot.
+    Specialized paths can snapshot ``prefix_sum`` into ``bank[:, nvb, :]``.
     The 2-kernel Triton fallback keeps the standalone copy.
     """
     if prefix_sum.shape[0] == 0:
@@ -477,16 +444,6 @@ def _aggregate(
             out_norm,
             write_bank_row=write_bank_row,
         )
-    if _use_sm8x_fused(prefix_sum.shape[1]):
-        return _aggregate_sm8x(
-            prefix_sum,
-            bank,
-            nvb,
-            score_proj,
-            score_norm,
-            out_norm,
-            write_bank_row=write_bank_row,
-        )[0]
     if _use_hip_fused(prefix_sum.shape[1], nvb):
         return _aggregate_hip(
             prefix_sum,
@@ -521,6 +478,7 @@ class AttnResidual:
         self.block_residual = hidden_states.new_empty(
             (num_tokens, block_num, hidden_size)
         )
+        self._inv_rms_cache: Optional[SM8xInvRMSCache] = None
         self.num_valid_blocks = 0
         # Whether a write snapshotted only this rank's slice of the rows, which
         # leaves the bank's other rows stale on this rank.
@@ -542,6 +500,42 @@ class AttnResidual:
     def _count_write(self, rows: Optional[slice]) -> None:
         self.num_valid_blocks += 1
         self.written_on_slice |= rows is not None
+
+    def _forward_sm8x(
+        self,
+        hidden_states: torch.Tensor,
+        prefix_sum: Optional[torch.Tensor],
+        score_proj: ReplicatedLinear,
+        score_norm: RMSNorm,
+        out_norm: RMSNorm,
+        rows: Optional[slice],
+        write: bool,
+        out: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from sglang.kernels.ops.attention.attn_res import (
+            SM8xInvRMSCache,
+            attn_res_fused_sm8x,
+        )
+
+        assert score_norm.variance_epsilon == out_norm.variance_epsilon
+        bank = self.block_residual if rows is None else self.block_residual[rows]
+        if rows is None and self._inv_rms_cache is None:
+            self._inv_rms_cache = SM8xInvRMSCache()
+        result = attn_res_fused_sm8x(
+            hidden_states if prefix_sum is None else prefix_sum,
+            bank,
+            self.num_valid_blocks,
+            get_cw(score_proj, score_norm, dtype=torch.bfloat16),
+            out_norm.weight,
+            score_norm.variance_epsilon,
+            delta=hidden_states if prefix_sum is not None else None,
+            write_bank_row=write,
+            out=out,
+            inv_rms_cache=self._inv_rms_cache if rows is None else None,
+        )
+        if write:
+            self._count_write(rows)
+        return result
 
     def forward(
         self,
@@ -569,24 +563,20 @@ class AttnResidual:
             if write:
                 self.write(prefix, rows)
             return hidden_states, prefix
-        # Layer 0 attention side: nothing banked yet
         if nvb == 0:
             assert prefix_sum is None
-            if write and _use_sm8x_fused(hidden_states.shape[1]):
-                bank = (
-                    self.block_residual if rows is None else self.block_residual[rows]
-                )
-                normed, prefix = _aggregate_sm8x(
-                    hidden_states,
-                    bank,
-                    nvb,
-                    score_proj,
-                    score_norm,
-                    out_norm,
-                    write_bank_row=True,
-                )
-                self._count_write(rows)  # row 0 written in-kernel
-                return normed, prefix
+        if (nvb or write) and _use_sm8x_fused(hidden_states.shape[1]):
+            return self._forward_sm8x(
+                hidden_states,
+                prefix_sum,
+                score_proj,
+                score_norm,
+                out_norm,
+                rows,
+                write,
+                out,
+            )
+        if nvb == 0:
             if write:
                 self.write(hidden_states, rows)
             return out_norm(hidden_states), hidden_states
@@ -600,7 +590,6 @@ class AttnResidual:
 
         fused_write = write and (
             _use_fast(hidden_states.shape[1])
-            or _use_sm8x_fused(hidden_states.shape[1])
             or _use_hip_fused(hidden_states.shape[1], nvb)
         )
         if prefix_sum is None and out is None:
@@ -616,20 +605,6 @@ class AttnResidual:
                 write_bank_row=fused_write,
             )
             prefix = hidden_states
-        elif _use_sm8x_fused(hidden_states.shape[1]):
-            # The fused kernel materializes the running prefix into its own
-            # output buffer, leaving a caller-owned prefix_sum untouched.
-            normed, prefix = _aggregate_sm8x(
-                hidden_states if prefix_sum is None else prefix_sum,
-                block_residual,
-                nvb,
-                score_proj,
-                score_norm,
-                out_norm,
-                delta=hidden_states if prefix_sum is not None else None,
-                write_bank_row=fused_write,
-                out=out,
-            )
         else:
             # Pending add: materialize the prefix, then aggregate.
             normed, prefix = _aggregate_fused_add(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import msgspec
 import torch
 import triton
 import triton.language as tl
@@ -162,6 +163,8 @@ def _aggregate_sm8x_kernel(
     BLOCK_ROWS: tl.constexpr,
     H: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    cache_ptr,  # [NB_total, T]
+    REFRESH_CACHE: tl.constexpr,
 ):
     """One CTA per token for the SM80/SM89 K3 attention-residual path.
 
@@ -169,6 +172,7 @@ def _aggregate_sm8x_kernel(
     dtype. This is the value consumed by the old eager add plus fallback and
     must also be the value retained by AttnResidual as its running prefix.
     """
+    T = tl.num_programs(0)
     pid_t = tl.program_id(0).to(tl.int64)
     offs_h = tl.max_contiguous(tl.arange(0, BLOCK_H), BLOCK_H)
     mask_h = offs_h < H
@@ -211,7 +215,14 @@ def _aggregate_sm8x_kernel(
                     other=0.0,
                     eviction_policy="evict_first",
                 ).to(tl.float32)
-                inv_rms = tl.rsqrt(tl.sum(values * values, axis=0) * (1.0 / H) + EPS)
+                if cache_ptr is not None and not REFRESH_CACHE:
+                    inv_rms = tl.load(cache_ptr + row * T + pid_t)
+                else:
+                    inv_rms = tl.rsqrt(
+                        tl.sum(values * values, axis=0) * (1.0 / H) + EPS
+                    )
+                    if REFRESH_CACHE:
+                        tl.store(cache_ptr + row * T + pid_t, inv_rms)
                 score = tl.sum(values * cw, axis=0) * inv_rms
                 new_max = tl.maximum(max_score, score)
                 old_scale = tl.exp(max_score - new_max)
@@ -252,6 +263,8 @@ def _aggregate_sm8x_kernel(
             inv_rms = tl.rsqrt(
                 tl.sum(updated_prefix * updated_prefix, axis=0) * (1.0 / H) + EPS
             )
+            if WRITE_BANK and cache_ptr is not None:
+                tl.store(cache_ptr + NVB * T + pid_t, inv_rms)
             score = tl.sum(updated_prefix * cw, axis=0) * inv_rms
             new_max = tl.maximum(max_score, score)
             old_scale = tl.exp(max_score - new_max)
@@ -325,12 +338,21 @@ def _aggregate_sm8x_kernel(
         mixed = mixed / denom
 
     out_inv_rms = tl.rsqrt(tl.sum(mixed * mixed, axis=0) * (1.0 / H) + EPS)
+    if NVB == 0 and WRITE_BANK and cache_ptr is not None:
+        tl.store(cache_ptr + pid_t, out_inv_rms)
     out_weight = tl.load(out_weight_ptr + offs_h, mask=mask_h, other=0.0).to(tl.float32)
     tl.store(
         out_ptr + pid_t * stride_om + offs_h,
         mixed * out_inv_rms * out_weight,
         mask=mask_h,
     )
+
+
+class SM8xInvRMSCache(msgspec.Struct):
+    """Bound to one append-only [T, NB, H] bank for a single forward."""
+
+    values: torch.Tensor | None = None  # [NB, T]
+    key: tuple[int, int, float] | None = None
 
 
 def attn_res_fused_sm8x(
@@ -343,6 +365,7 @@ def attn_res_fused_sm8x(
     delta: torch.Tensor | None = None,
     write_bank_row: bool = False,
     out: torch.Tensor | None = None,
+    inv_rms_cache: SM8xInvRMSCache | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Aggregate, normalize and optionally snapshot a 7168-wide SM8x prefix."""
     assert prefix_sum.shape[1] == 7168
@@ -354,10 +377,26 @@ def attn_res_fused_sm8x(
     if out is None:
         out = torch.empty_like(prefix_sum)
     prefix = torch.empty_like(prefix_sum) if delta is not None else prefix_sum
-    block_rows = 1 if T >= 256 or nvb <= 1 else 4
-    num_warps = 8 if block_rows > 1 else 4
-    if T >= 256 and (nvb >= 4 or nvb == 1):
-        num_warps = 8
+    large_batch = T >= 256
+    block_rows = 1 if large_batch or nvb <= 1 else 4
+    num_warps = 8 if block_rows > 1 or (large_batch and (nvb >= 4 or nvb == 1)) else 4
+    cache = None
+    refresh = False
+    # Only the large-T schedule keeps one row per reduction across all layers.
+    if (
+        inv_rms_cache is not None
+        and large_batch
+        and bank.dtype == prefix_sum.dtype == torch.bfloat16
+    ):
+        assert bank.shape[0] == T and bank.shape[2] == H
+        if inv_rms_cache.values is None:
+            inv_rms_cache.values = bank.new_empty(
+                (bank.shape[1], T), dtype=torch.float32
+            )
+        cache = inv_rms_cache.values
+        # PP handoff and standalone writes can leave snapshots uncached.
+        # Changing warp count changes the FP32 reduction order.
+        refresh = nvb > 0 and inv_rms_cache.key != (nvb, num_warps, eps)
     _aggregate_sm8x_kernel[(T,)](
         prefix_sum,
         prefix_sum if delta is None else delta,
@@ -378,7 +417,11 @@ def attn_res_fused_sm8x(
         BLOCK_ROWS=block_rows,
         H=H,
         BLOCK_H=triton.next_power_of_2(H),
+        cache_ptr=cache,
+        REFRESH_CACHE=refresh,
         num_warps=num_warps,
         num_stages=2,
     )
+    if cache is not None:
+        inv_rms_cache.key = (nvb + int(write_bank_row), num_warps, eps)
     return out, prefix
