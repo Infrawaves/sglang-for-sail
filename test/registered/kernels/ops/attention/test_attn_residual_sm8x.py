@@ -15,10 +15,12 @@ from sglang.srt.layers.attn_residual import (
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+# backend-specific: PPU Triton must preserve the uncached FP32 reduction order.
+register_ppu_ci(est_time=120, suite="stage-a-test-1-gpu-ppu")
 
 _H = 7168
 _EPS = 1e-6
@@ -175,7 +177,91 @@ class TestKimiK3AttentionResidualSM8x(CustomTestCase):
         )
         self.assertIs(prefix, hidden_states)
         self.assertEqual(residual.num_valid_blocks, 1)
+        self.assertIsNone(residual._inv_rms_cache.values)
         self.assertTrue(torch.equal(residual.block_residual[:, 0], hidden_states))
+
+    @patch("sglang.srt.layers.attn_residual._use_sm8x_fused", return_value=True)
+    def test_snapshot_reuse_matches_uncached_reductions(self, _):
+        other_proj, other_norm = _make_modules(seed=13)
+        other_norm.variance_epsilon = 1e-2
+        for T, slots, inherited in ((256, 4, 0), (257, 6, 4), (511, 8, 4)):
+            with self.subTest(T=T, slots=slots, inherited=inherited):
+                x, bank = _make_inputs(T, seed=T, num_bank_slots=slots)
+                residual = AttnResidual(x, slots, bank[:, :inherited])
+                residual.block_residual[:, inherited:].copy_(bank[:, inherited:])
+                out = torch.empty_like(x)
+                delta = torch.randn_like(x)
+
+                def check(proj, norm, write=False, add=False):
+                    nvb = residual.num_valid_blocks
+                    expected, prefix = attn_res_fused_sm8x(
+                        x,
+                        bank,
+                        nvb,
+                        get_cw(proj, norm, torch.bfloat16),
+                        norm.weight,
+                        norm.variance_epsilon,
+                        delta=delta if add else None,
+                        write_bank_row=write,
+                    )
+                    actual, updated = residual.forward(
+                        delta if add else x,
+                        x if add else None,
+                        proj,
+                        norm,
+                        norm,
+                        write=write,
+                        out=out,
+                    )
+                    self.assertIs(actual, out)
+                    for a, b in (
+                        (actual, expected),
+                        (updated, prefix),
+                        (residual.block_residual, bank),
+                    ):
+                        self.assertTrue(
+                            torch.equal(a.view(torch.int16), b.view(torch.int16))
+                        )
+
+                for n in range(inherited, slots):
+                    check(self.proj, self.norm, write=True, add=n > 0)
+                    check(self.proj, self.norm)
+                # An epsilon change must rebuild every row, both for this read
+                # and for the next read that reuses the refreshed scalars.
+                residual._inv_rms_cache.values.fill_(float("nan"))
+                check(other_proj, other_norm)
+                check(other_proj, other_norm, add=True)
+                check(self.proj, self.norm, add=True)
+
+    @patch("sglang.srt.layers.attn_residual._use_sm8x_fused", return_value=True)
+    def test_standalone_write_and_slice_reads(self, _):
+        x, bank = _make_inputs(513, seed=42, num_bank_slots=6)
+        residual = AttnResidual(x, 6, bank[:, :4])
+        cw = get_cw(self.proj, self.norm, torch.bfloat16)
+        residual.forward(x, None, self.proj, self.norm, self.norm)
+        residual.write(bank[:, 4])
+        for rows in (None, slice(256, 513), slice(0, 255), None):
+            with self.subTest(rows=rows):
+                local = x if rows is None else x[rows]
+                expected, _ = attn_res_fused_sm8x(
+                    local,
+                    bank if rows is None else bank[rows],
+                    5,
+                    cw,
+                    self.norm.weight,
+                    _EPS,
+                )
+                actual, _ = residual.forward(
+                    local,
+                    None,
+                    self.proj,
+                    self.norm,
+                    self.norm,
+                    rows=rows,
+                )
+                self.assertTrue(
+                    torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+                )
 
     def test_sm8x_dispatch_is_sail_only(self):
         with (
