@@ -23,8 +23,6 @@ def can_use_kda_norm_interleave(
         weight.numel() == 128
         and x.dtype == gate.dtype == weight.dtype == torch.bfloat16
         and x.is_contiguous()
-        and gate.stride(1) == 1
-        and (gate.stride(0) | gate.storage_offset() | x.storage_offset()) % 8 == 0
     )
 
 
