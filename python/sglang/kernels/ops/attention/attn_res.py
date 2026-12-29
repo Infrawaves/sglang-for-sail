@@ -342,6 +342,7 @@ def attn_res_fused_sm8x(
     eps: float,
     delta: torch.Tensor | None = None,
     write_bank_row: bool = False,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Aggregate, normalize and optionally snapshot a 7168-wide SM8x prefix."""
     assert prefix_sum.shape[1] == 7168
@@ -350,7 +351,8 @@ def attn_res_fused_sm8x(
     if prefix_sum.shape[0] == 0:
         return torch.empty_like(prefix_sum), prefix_sum
     T, H = prefix_sum.shape
-    out = torch.empty_like(prefix_sum)
+    if out is None:
+        out = torch.empty_like(prefix_sum)
     prefix = torch.empty_like(prefix_sum) if delta is not None else prefix_sum
     block_rows = 1 if T >= 256 or nvb <= 1 else 4
     num_warps = 8 if block_rows > 1 else 4
