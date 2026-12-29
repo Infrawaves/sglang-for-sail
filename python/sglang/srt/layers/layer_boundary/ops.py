@@ -97,7 +97,7 @@ def tp_slice(hidden_states, residual):
 
 
 class GatheredInput:
-    """A stage input its read already gathered over attention TP, which the
+    """A stage input its read already gathered over attention TP or CP, which the
     entry's gather then passes on as it is."""
 
     __slots__ = ("value",)

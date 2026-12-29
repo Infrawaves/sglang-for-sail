@@ -421,6 +421,7 @@ def _update_read(
     pre_move: Optional[Callable],
     enters_stack: bool,
     read: ResidualReadout,
+    stage_gathers: Tuple[Callable, ...] = (),
     read_gathers: Tuple[Callable, ...] = (),
     read_gather_indices: Tuple[int, ...] = (),
     update: ResidualUpdate = PLAIN_ADD,
@@ -438,6 +439,11 @@ def _update_read(
         hidden_states, residual = pre_move(hidden_states, residual)
     if enters:
         hidden_states, residual = read.init_residual(hidden_states), None
+    for fused in stage_gathers:
+        result = fused(hidden_states, residual, norm, forward_batch)
+        if result is not None:
+            gathered, residual = result
+            return GatheredInput(gathered), residual
     if read_gather_indices:
         read_gathers = (read.gathering_reads[i] for i in read_gather_indices)
     for fused in read_gathers:
@@ -568,6 +574,8 @@ def _then_attn_cp_gather(
     hidden_states, residual = gather(
         hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
     )
+    if isinstance(hidden_states, GatheredInput):
+        return hidden_states.value, residual
     return attn_cp_interleave_gather(hidden_states), residual
 
 

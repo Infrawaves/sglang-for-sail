@@ -142,6 +142,7 @@ def _aggregate_sm8x(
     out_norm: RMSNorm,
     delta: Optional[torch.Tensor] = None,
     write_bank_row: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused SM80/SM89 aggregate returning ``(normed, prefix)``.
 
@@ -163,6 +164,7 @@ def _aggregate_sm8x(
         score_norm.variance_epsilon,
         delta=delta,
         write_bank_row=write_bank_row,
+        out=out,
     )
 
 
@@ -550,6 +552,7 @@ class AttnResidual:
         out_norm: RMSNorm,
         rows: Optional[slice] = None,
         write: bool = False,
+        out: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Aggregate; with write=True also snapshot the aggregated prefix
         (the second return value) into the next bank row — fused into the
@@ -600,7 +603,7 @@ class AttnResidual:
             or _use_sm8x_fused(hidden_states.shape[1])
             or _use_hip_fused(hidden_states.shape[1], nvb)
         )
-        if prefix_sum is None:
+        if prefix_sum is None and out is None:
             # hidden_states already is the whole head (PP entry or a
             # block-boundary restart).
             normed = _aggregate(
@@ -617,14 +620,15 @@ class AttnResidual:
             # The fused kernel materializes the running prefix into its own
             # output buffer, leaving a caller-owned prefix_sum untouched.
             normed, prefix = _aggregate_sm8x(
-                prefix_sum,
+                hidden_states if prefix_sum is None else prefix_sum,
                 block_residual,
                 nvb,
                 score_proj,
                 score_norm,
                 out_norm,
-                delta=hidden_states,
+                delta=hidden_states if prefix_sum is not None else None,
                 write_bank_row=fused_write,
+                out=out,
             )
         else:
             # Pending add: materialize the prefix, then aggregate.

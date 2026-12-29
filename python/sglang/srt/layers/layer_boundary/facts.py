@@ -109,6 +109,7 @@ def facts_of(declaration):
     return replace(
         declaration,
         read=ReadFacts.of(declaration.read),
+        gathering_read_fusions=(),
         update=UpdateFacts.of(declaration.update),
         output_transform=TransformFacts.of(declaration.output_transform),
         sum_impl=declaration.sum_impl.facts()
