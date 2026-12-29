@@ -1687,7 +1687,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     self.assertNotIn("activation", get_buffer.call_args.kwargs)
                 if ppu:
                     dispatch_args = deep_gemm.mega_moe_pre_dispatch.call_args.args
-                    self.assertEqual(dispatch_args[1].dtype, torch.int64)
+                    self.assertEqual(dispatch_args[1].dtype, torch.int32)
                     for tensor in dispatch_args[:3]:
                         self.assertTrue(tensor.is_contiguous())
                     for actual, expected in zip(
@@ -1702,6 +1702,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                             "num_tokens": num_tokens,
                             "group_size": 32,
                             "mma_type": mma_type,
+                            "valid_token_count": None,
                         },
                     )
                     triton_dispatch.assert_not_called()
@@ -1747,7 +1748,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             [[1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0], [float("nan")] * 4],
             dtype=torch.bfloat16,
         )
-        valid_token_count = torch.tensor(1)
+        expected_valid_token_count = torch.tensor(1, dtype=torch.int32)
         buffer = SimpleNamespace(
             x=object(), x_sf=object(), topk_idx=object(), topk_weights=object()
         )
@@ -1764,6 +1765,8 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             num_tokens,
             group_size=32,
             mma_type="fp4xfp4",
+            *,
+            valid_token_count=None,
         ):
             self.assertIs(buf_x, buffer.x)
             self.assertIs(buf_x_sf, buffer.x_sf)
@@ -1772,16 +1775,25 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             self.assertEqual(num_tokens, 3)
             self.assertEqual(group_size, 32)
             self.assertEqual(mma_type, expected_mma_type)
-            self.assertEqual(ids.dtype, torch.int64)
-            self.assertTrue(torch.isfinite(x).all())
-            valid = int(valid_token_count)
-            self.assertTrue(torch.all(ids[valid:] == -1))
-            self.assertTrue(torch.all(weights[valid:] == 0))
+            valid = int(expected_valid_token_count)
+            self.assertEqual(ids.dtype, torch.int32)
+            if mma_type == "fp4xfp4":
+                self.assertIs(valid_token_count, expected_valid_token_count)
+                self.assertIs(x, routed_input)
+                self.assertIs(ids, topk.topk_ids)
+                self.assertIs(weights, topk.topk_weights)
+            else:
+                self.assertIsNone(valid_token_count)
+                self.assertTrue(torch.isfinite(x).all())
+                self.assertTrue(torch.all(ids[valid:] == -1))
+                self.assertTrue(torch.all(weights[valid:] == 0))
             staged.update(x=x, weights=weights)
 
         def kernel(y, l1, l2, buf, **kwargs):
             y.copy_(staged["x"] * staged["weights"].sum(-1, keepdim=True))
-            y[int(valid_token_count) :].fill_(float("nan"))
+            # Only FP4 relies on combine to zero rows with no valid routes.
+            tail = y[int(expected_valid_token_count) :]
+            tail.fill_(0 if expected_mma_type == "fp4xfp4" else float("nan"))
 
         for mma_type in ("fp4xfp4", "fp8xfp4", "bf16xfp4"):
             expected_mma_type = mma_type
@@ -1825,12 +1837,12 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         ),
                     ):
                         for valid in (1, 0, 2):
-                            valid_token_count.fill_(valid)
+                            expected_valid_token_count.fill_(valid)
                             actual = KimiK3MoE._forward_mega_experts(
                                 owner,
                                 routed_input,
                                 topk,
-                                valid_token_count=valid_token_count,
+                                valid_token_count=expected_valid_token_count,
                             )
                             expected = torch.zeros_like(routed_input)
                             expected[:valid] = routed_input[:valid] * 2
