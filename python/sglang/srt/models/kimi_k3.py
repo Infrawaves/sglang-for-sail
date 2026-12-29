@@ -20,6 +20,10 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
+from sglang.kernels.ops.layernorm.k3_kda_norm import (
+    can_use_kda_norm_interleave,
+    kimi_k3_kda_norm_interleave,
+)
 from sglang.srt.configs.kimi_k3 import KimiK3Config
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.distributed import (
@@ -2143,6 +2147,14 @@ def _prefetch_shared_weights(attn, rows: int) -> None:
         stream.prefetch(attn._shared_weight_slot)
 
 
+def _interleaved_gemm(x: torch.Tensor, weight: torch.Tensor, cp_size: int) -> torch.Tensor:
+    from deep_gemm import bf16_gemm_nt_interleaved
+
+    out = x.new_empty((x.shape[0], weight.shape[0]))
+    bf16_gemm_nt_interleaved(x, weight, out, cp_size)
+    return out
+
+
 class KimiK3DeltaAttention(nn.Module):
     """KDA attention; optional full-rank gate."""
 
@@ -2733,7 +2745,10 @@ class KimiK3DeltaAttention(nn.Module):
         self._kda_fused_decode_ready = True
 
     def forward_qkvbfg_fused(
-        self, hidden_states: torch.Tensor, defer_f_b: bool = False
+        self,
+        hidden_states: torch.Tensor,
+        defer_f_b: bool = False,
+        interleave_cp_size: int = 1,
     ):
         if self.use_full_rank_gate:
             if self._bfa_scale is not None and hidden_states.dtype == torch.bfloat16:
@@ -2765,7 +2780,11 @@ class KimiK3DeltaAttention(nn.Module):
                 from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm as gemm
 
                 if self.use_fused_input_projection:
-                    fused_states = gemm(hidden_states, w)
+                    fused_states = (
+                        _interleaved_gemm(hidden_states, w, interleave_cp_size)
+                        if interleave_cp_size > 1
+                        else gemm(hidden_states, w)
+                    )
                     qkv_end, qkvg_end = self.split_sizes[0], sum(self.split_sizes)
                     f_a_end = qkvg_end + n_fa
                     qkv = fused_states[..., :qkv_end]
@@ -2794,7 +2813,8 @@ class KimiK3DeltaAttention(nn.Module):
                     return qkv, beta, forget_gate, g_proj_states
 
                 if (
-                    self._bfa_alt_stream is not None
+                    interleave_cp_size == 1
+                    and self._bfa_alt_stream is not None
                     and get_is_capture_mode()
                     and 0 < hidden_states.shape[0] <= self._bfa_bs_limit
                 ):
@@ -2818,9 +2838,15 @@ class KimiK3DeltaAttention(nn.Module):
                     cur.wait_stream(alt)
                     return qkv, beta, forget_gate, g_proj_states
 
-                fused_states, _ = self.fused_qkvg_proj(hidden_states)
+                if interleave_cp_size > 1:
+                    fused_states = _interleaved_gemm(
+                        hidden_states, self.fused_qkvg_proj.weight, interleave_cp_size
+                    )
+                    bfa = _interleaved_gemm(hidden_states, w, interleave_cp_size)
+                else:
+                    fused_states, _ = self.fused_qkvg_proj(hidden_states)
+                    bfa = gemm(hidden_states, w)
                 qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
-                bfa = gemm(hidden_states, w)
                 forget_gate = (
                     bfa[..., :n_fa]
                     if defer_f_b
@@ -2841,6 +2867,28 @@ class KimiK3DeltaAttention(nn.Module):
             )
         return qkv, beta, forget_gate, g_proj_states
 
+    def _can_project_rank_major(self, x: torch.Tensor) -> bool:
+        if (
+            not self.use_full_rank_gate
+            or self._bfa_w is None
+            or self._bfa_scale is not None
+        ):
+            return False
+
+        from sglang.srt.layers.quantization.unquant import (
+            UnquantizedLinearMethod,
+            should_use_ppu_bf16_dense,
+        )
+
+        if not should_use_ppu_bf16_dense(x, self._bfa_w):
+            return False
+        if self.use_fused_input_projection:
+            return True
+        qkvg = self.fused_qkvg_proj
+        if not isinstance(qkvg.quant_method, UnquantizedLinearMethod):
+            return False
+        return should_use_ppu_bf16_dense(x, qkvg.weight)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -2851,9 +2899,23 @@ class KimiK3DeltaAttention(nn.Module):
         # Under interleave prefill CP the boundary hands the CP shards
         # gathered rank-major; the recurrence needs sequence order.
         gathered_rows = hidden_states.shape[0]
-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
-        # Match the padded shard that MoE sees after CP reduce-scatter.
-        cp_size = get_parallel().attn_cp_size if is_interleave_extend(forward_batch) else 1
+        cp_size = (
+            get_parallel().attn_cp_size if is_interleave_extend(forward_batch) else 1
+        )
+        meta = forward_batch.attn_cp_metadata
+        # The fused store handles regular CP shards, not padding or indexed gathers.
+        regular_cp = (
+            cp_size > 1
+            and meta.gather_index is None
+            and meta.total_seq_lens == gathered_rows
+        )
+        interleave_cp_size = (
+            cp_size if regular_cp and self._can_project_rank_major(hidden_states) else 1
+        )
+        if interleave_cp_size == 1:
+            hidden_states = cp_interleave_to_sequence_order(
+                hidden_states, forward_batch
+            )
         _prefetch_shared_weights(self, gathered_rows // cp_size)
 
         defer_f_b = (
@@ -2861,7 +2923,9 @@ class KimiK3DeltaAttention(nn.Module):
         )
         if self.do_fuse_qkvbfg or self.use_full_rank_gate:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
-                hidden_states, defer_f_b=defer_f_b
+                hidden_states,
+                defer_f_b=defer_f_b,
+                interleave_cp_size=interleave_cp_size,
             )
         else:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg(
@@ -2900,47 +2964,34 @@ class KimiK3DeltaAttention(nn.Module):
             fused_onorm = self.attn._k3_onorm_consumed
         if defer_f_b:
             self.attn._k3_deferred_f_b = False
-        core_attn_out = self._norm_and_interleave(
-            core_attn_out,
-            g_proj_states,
-            forward_batch,
-            gathered_rows,
-            cp_size,
-            fused_onorm,
-        )
+        if (
+            _is_sail
+            and regular_cp
+            and not fused_onorm
+            and can_use_kda_norm_interleave(
+                core_attn_out, g_proj_states, self.o_norm.weight
+            )
+        ):
+            core_attn_out = kimi_k3_kda_norm_interleave(
+                core_attn_out.squeeze(0).flatten(-2),
+                g_proj_states,
+                self.o_norm.weight,
+                cp_size=cp_size,
+                eps=self.o_norm.eps,
+            )
+        else:
+            if not fused_onorm:
+                norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
+                # The Triton norm reads dense heads even when the gate is strided.
+                core_attn_out = self.o_norm(core_attn_out.contiguous(), norm_gate)
+            core_attn_out = cp_sequence_to_interleave_order(
+                core_attn_out.squeeze(0).flatten(-2), forward_batch, gathered_rows
+            )
         if self.all_reduce_fusion:
             out = _k3_symm_o_proj_out(self.o_proj, core_attn_out)
             partial, _ = self.o_proj(core_attn_out, output_tensor=out)
             return partial
         return self.o_proj(core_attn_out)[0]
-
-    def _norm_and_interleave(
-        self, x, gate, forward_batch, gathered_rows, cp_size, fused_onorm
-    ):
-        if not fused_onorm:
-            if (
-                _is_sail
-                and cp_size > 1
-                and forward_batch.attn_cp_metadata.gather_index is None
-                and forward_batch.attn_cp_metadata.total_seq_lens == gathered_rows
-            ):
-                from sglang.kernels.ops.layernorm.k3_kda_norm import (
-                    kimi_k3_kda_norm_interleave,
-                )
-
-                out = kimi_k3_kda_norm_interleave(
-                    x.squeeze(0).flatten(-2),
-                    gate,
-                    self.o_norm.weight,
-                    cp_size=cp_size,
-                    eps=self.o_norm.eps,
-                )
-                if out is not None:
-                    return out
-            x = self.o_norm(x, gate.unflatten(-1, (-1, self.head_dim)))
-        return cp_sequence_to_interleave_order(
-            x.squeeze(0).flatten(-2), forward_batch, gathered_rows
-        )
 
 
 class KimiK3MLAAttention(DeepseekV2AttentionMLA):
