@@ -27,7 +27,7 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_sail, logger
-from sglang.srt.utils.common import is_gfx95_supported, rank0_log
+from sglang.srt.utils.common import get_device_sm, is_gfx95_supported, rank0_log
 
 # KDA always uses the triton causal_conv1d_fn (no CUDA override).
 # Only causal_conv1d_update needs platform-specific overrides for decode.
@@ -1104,6 +1104,31 @@ class KDAAttnBackend(MambaAttnBackendBase):
         conv_states: torch.Tensor,
         cache_indices: torch.Tensor,
     ) -> torch.Tensor:
+        initial = self._prefill_has_initial_state(forward_batch)
+        if (
+            is_sail()
+            and get_device_sm() == 89
+            and mixed_qkv.is_cuda
+            and layer.bias is None
+            and layer.q_dim == layer.k_dim == layer.v_dim
+            # TBO slices can retain the parent batch's CPU lengths.
+            and forward_batch.tbo_parent_token_range is None
+        ):
+            from sglang.kernels.ops.mamba._ppu_kda_conv import _try_ppu_kda_conv4
+
+            # The generic interface transposes the pool to [slot, channel, history].
+            out = _try_ppu_kda_conv4(
+                x=mixed_qkv,
+                weight=layer.conv_weights,
+                states=conv_states.transpose(-1, -2),
+                indices=cache_indices,
+                initial=initial,
+                query_start_loc=self.forward_metadata.query_start_loc,
+                seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            )
+            if out is not None:
+                return out
+
         # Depthwise conv is channel-independent, so one packed call over the
         # full qkv width matches the decode path and saves two kernel launches.
         return causal_conv1d_fn(
@@ -1112,7 +1137,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             layer.bias,
             activation="silu",
             conv_states=conv_states,
-            has_initial_state=self._prefill_has_initial_state(forward_batch),
+            has_initial_state=initial,
             cache_indices=cache_indices,
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
@@ -1183,7 +1208,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
         qkv = self._convolve_prefill(
             layer, forward_batch, mixed_qkv, conv_states, cache_indices
         )
-        q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
+        if qkv.ndim == 3:
+            q, k, v = qkv.unbind(0)
+        else:
+            q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
 
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
