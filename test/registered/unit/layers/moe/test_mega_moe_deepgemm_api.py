@@ -1791,11 +1791,9 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
 
         def kernel(y, l1, l2, buf, **kwargs):
             y.copy_(staged["x"] * staged["weights"].sum(-1, keepdim=True))
-            y[int(expected_valid_token_count) :].fill_(float("nan"))
-
-        def clear_tail(y, valid_token_count):
-            self.assertIs(valid_token_count, expected_valid_token_count)
-            y[int(valid_token_count) :].zero_()
+            # Only FP4 relies on combine to zero rows with no valid routes.
+            tail = y[int(expected_valid_token_count) :]
+            tail.fill_(0 if expected_mma_type == "fp4xfp4" else float("nan"))
 
         for mma_type in ("fp4xfp4", "fp8xfp4", "bf16xfp4"):
             expected_mma_type = mma_type
@@ -1823,8 +1821,6 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     )
                     deep_gemm = ModuleType("deep_gemm")
                     deep_gemm.mega_moe_pre_dispatch = pre_dispatch
-                    if mma_type == "fp4xfp4":
-                        deep_gemm.mega_moe_clear_tail = clear_tail
                     deep_gemm.fp4_fp4_mega_moe = kernel
                     deep_gemm.fp8_fp4_mega_moe = kernel
                     deep_gemm.bf16_fp4_mega_moe = kernel

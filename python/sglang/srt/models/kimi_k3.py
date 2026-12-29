@@ -999,7 +999,6 @@ class KimiK3MoE(nn.Module):
         mma_type = _mega_moe_mma_type(self.experts)
         buf = self._mega_moe_buffer()
 
-        ppu_fp4 = is_sail() and mma_type == "fp4xfp4"
         if num_tokens > 0:
             topk_ids_in = topk_output.topk_ids.to(torch.int32)
             topk_weights_in = topk_output.topk_weights.to(torch.float32)
@@ -1012,10 +1011,8 @@ class KimiK3MoE(nn.Module):
             )
 
         valid_rows = None
-        if (
-            not ppu_fp4
-            and valid_token_count is not None
-            and (is_sail() or mma_type == "mxf4xmxf4")
+        if valid_token_count is not None and (
+            mma_type == "mxf4xmxf4" or (is_sail() and mma_type != "fp4xfp4")
         ):
             # The graph bucket is static; its live CP prefix changes on replay.
             # Mask NaNs as well as routes before quantization/dispatch.
@@ -1046,7 +1043,7 @@ class KimiK3MoE(nn.Module):
                 num_tokens=num_tokens,
                 group_size=32,
                 mma_type=mma_type,
-                valid_token_count=valid_token_count if ppu_fp4 else None,
+                valid_token_count=valid_token_count if mma_type == "fp4xfp4" else None,
             )
         elif mma_type == "mxf4xmxf4":
             # The SGLang dispatcher writes FP8; packed E2M1 uses DeepGEMM.
@@ -1099,9 +1096,8 @@ class KimiK3MoE(nn.Module):
                 **situ_kwargs,
             )
         y = y[:num_tokens]
-        if ppu_fp4 and valid_token_count is not None:
-            deep_gemm.mega_moe_clear_tail(y, valid_token_count)
-        elif valid_rows is not None:
+        # PPU FP4 pre-dispatch invalidates padded routes, so combine already writes zeros.
+        if valid_rows is not None:
             y.masked_fill_(~valid_rows[:, None], 0)
         if not self.experts.should_fuse_routed_scaling_factor_in_topk:
             if (
