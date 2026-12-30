@@ -24,6 +24,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     cutlass_fp8_supported,
     input_to_float8,
     normalize_e4m3fn_to_e4m3fnuz,
+    sglang_per_token_quant_fp8,
 )
 from sglang.srt.utils import set_weight_attrs
 
@@ -203,6 +204,44 @@ class W8A8Fp8LinearMethod(LinearMethodBase):
             bias=bias,
             cutlass_fp8_supported=self.cutlass_fp8_supported,
         )
+
+
+class PpuChannelwiseFp8LinearMethod(LinearMethodBase):
+    """Post-load BF16 conversion for bias-free PPU projections. Keep NT weights."""
+
+    @classmethod
+    def from_bf16(cls, layer):
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        if not isinstance(layer.quant_method, UnquantizedLinearMethod):
+            return
+        if layer.weight.dtype != torch.bfloat16 or layer.bias is not None:
+            return
+        weight, scale = sglang_per_token_quant_fp8(layer.weight.data.contiguous())
+        layer.weight.data = weight
+        layer.register_buffer("weight_scale", scale, persistent=False)
+        layer.quant_method = cls()
+
+    def apply(self, layer, x, bias=None):
+        src = x[0] if isinstance(x, tuple) else x
+        output = src.new_empty(
+            (*src.shape[:-1], layer.weight.shape[0]), dtype=torch.bfloat16
+        )
+        return self.apply_into(layer, x, output, bias)
+
+    def apply_into(self, layer, x, output, bias=None):
+        from sglang.srt.layers.deep_gemm_wrapper import gemm_nt_f8f8bf16
+
+        if output.numel():
+            # The caller may already have quantized x as (E4M3 values, per-token FP32 scales).
+            if not isinstance(x, tuple):
+                x = sglang_per_token_quant_fp8(x.reshape(-1, x.shape[-1]).contiguous())
+            gemm_nt_f8f8bf16(
+                x,
+                (layer.weight, layer.weight_scale),
+                output.view(-1, layer.weight.shape[0]),
+            )
+        return output
 
 
 class W8A8FP8MoEMethod(FusedMoEMethodBase):

@@ -25,13 +25,15 @@ def load(path):
         bucket = records.setdefault(key, {})
         assert r["m"] not in bucket
         bucket[r["m"]] = r
-    return run["device"], records
+    return run["device"], run.get("dtype", "bfloat16"), records
 
 
 def build(first, second, dest):
-    device, a = load(first)
-    device2, b = load(second)
-    assert device == device2 and a.keys() == b.keys()
+    device, dtype, a = load(first)
+    device2, dtype2, b = load(second)
+    assert device == device2 and dtype == dtype2 and a.keys() == b.keys()
+    if dtype == "float8_e4m3fn":
+        dest = dest / "fp8"
     dest.mkdir(parents=True, exist_ok=True)
     for key, buckets in a.items():
         world, k, n, merged = key
@@ -50,7 +52,7 @@ def build(first, second, dest):
         table = dict(
             schema_version=1,
             match=dict(
-                device_name=device, world_size=world, k=k, n=n, dtype="bfloat16"
+                device_name=device, world_size=world, k=k, n=n, dtype=dtype
             ),
             selection=dict(rule="floor_m", fallback="baseline"),
             source=dict(
@@ -59,7 +61,14 @@ def build(first, second, dest):
                 consumer="KDA merged input projection"
                 if merged
                 else "KDA fused_qkvg_proj",
-                note="B02 CP8. AttnResidual and KDA tail included. PCCL + DeepGEMM interleaved vs TwoStage CE. Use CE only when faster in both runs. DeepGEMM selects the math tile.",
+                note=(
+                    "CP8, DG_FP8_CHANNELWISE_PROMOTION=0. AttnResidual and KDA tail "
+                    "included. PCCL + interleave + FP8 "
+                    "vs quantize + TwoStage CE + FP8 interleaved. "
+                    "Use CE only when faster in both runs."
+                    if dtype == "float8_e4m3fn"
+                    else "B02 CP8. AttnResidual and KDA tail included. PCCL + DeepGEMM interleaved vs TwoStage CE. Use CE only when faster in both runs. DeepGEMM selects the math tile."
+                ),
             ),
             validation=dict(
                 shared_workspace_gpu_validated=True,

@@ -24,6 +24,34 @@ from sglang.srt.layers.quantization import unquant
 from sglang.srt.models import kimi_k3 as k3
 
 
+def _prepare_fp8(attn, workspace, weight):
+    from sglang.srt.layers.quantization.fp8_utils import sglang_per_token_quant_fp8
+    from sglang.srt.layers.quantization.w8a8_fp8 import PpuChannelwiseFp8LinearMethod
+
+    group = SimpleNamespace(
+        device_group=workspace.group,
+        world_size=workspace.world,
+        rank_in_group=workspace.rank,
+    )
+    q, scale = sglang_per_token_quant_fp8(weight)
+    if attn.use_fused_input_projection:
+        attn._bfa_w, attn._bfa_scale = q, scale
+        attn.f_b_proj = lambda x: (x @ attn._bfa_f_b_w.T, None)
+    else:
+        # Match the replicated f_a and TP-local beta rows of the split projection.
+        fa, b = attn._bfa_fa_size, attn._bfa_b_size
+        dist.broadcast(attn._bfa_w[:fa], src=0)
+        attn._bfa_w[fa + b :].zero_()
+        attn._bfa_w, attn._bfa_scale = sglang_per_token_quant_fp8(attn._bfa_w)
+        attn._bfa_scale[fa + b :].fill_(1)
+        layer = SimpleNamespace(weight=q, weight_scale=scale)
+        method = PpuChannelwiseFp8LinearMethod()
+        attn.fused_qkvg_proj = lambda x: (method.apply(layer, x), None)
+        attn.fused_qkvg_proj.weight = q
+        attn.fused_qkvg_proj.weight_scale = scale
+    return SimpleNamespace(group=group, use_fp8_gemm=True)
+
+
 def benchmark(workspace, m, merged):
     rank, tp, k = workspace.rank, workspace.world, workspace.k
     rows = m // tp
@@ -56,28 +84,42 @@ def benchmark(workspace, m, merged):
     bank = AttnBank().open(x, 2, rand(rows, 1, k))
     norm = SimpleNamespace(weight=rand(k), variance_epsilon=1e-5)
     score = SimpleNamespace(weight=rand(1, k))
-    gather = fusion.FusedAttnInputGather(None, attn, is_kda=True)
-    projection = workspace.prepare_bf16_projection(m, n, interleave=True)
+    fp8 = workspace.mode == "channelwise"
+    manager = (
+        _prepare_fp8(attn, workspace, weight)
+        if fp8
+        else SimpleNamespace(use_fp8_gemm=False)
+    )
+    gather = fusion.FusedAttnInputGather(manager, attn, is_kda=True)
+    prepare = (
+        workspace.prepare_fp8_projection if fp8 else workspace.prepare_bf16_projection
+    )
+    projection = prepare(m, n, interleave=True)
     assert projection is not None
     gathered = x.new_empty((m, k))
 
     def baseline():
         local, head = bank.forward(x, residual, score, norm, norm)
         dist.all_gather_into_tensor(gathered, local)
+        if fp8:
+            from sglang.kernels.ops.memory.interleave_rows import interleave_rows
+
+            return (head, *attn.forward_qkvbfg_fused(interleave_rows(gathered, tp, m)))
         return (head, *attn.forward_qkvbfg_fused(gathered, interleave_cp_size=tp))
 
     def optimized():
-        _, head = bank.forward(
-            x, residual, score, norm, norm, out=projection.local_input
+        local, head = bank.forward(
+            x, residual, score, norm, norm, out=None if fp8 else projection.local_input
         )
         try:
-            full = gather.gather(projection)
+            full = gather.gather(projection, local)
             return (head, *attn.forward_qkvbfg_fused(full, interleave_cp_size=tp))
         finally:
             fusion.clear_fused_qkv_projection()
 
     def validate(expected, actual):
-        assert torch.equal(gathered, projection.gathered_input)
+        if not fp8:
+            assert torch.equal(gathered, projection.gathered_input)
         for ref, result in zip(expected, actual, strict=True):
             check_output(result, ref)
 
@@ -106,7 +148,11 @@ def benchmark(workspace, m, merged):
     torch.cuda.synchronize()
     validate(reference, result)
     del reference, result
-    route = workspace._context.bf16_route(m, n, projection=True)
+    route = (
+        ("ce", "two_stage" if workspace._storage.rank_order else "one_stage")
+        if fp8
+        else workspace._context.bf16_route(m, n, projection=True)
+    )
     assert route == ("ce", "two_stage"), route
     single = [capture(fn, 1) for fn in functions.values()]
     for _ in range(3):
@@ -160,6 +206,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--ms", type=int, nargs="+", required=True)
+    parser.add_argument("--fp8", action="store_true")
     args = parser.parse_args()
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
@@ -167,7 +214,7 @@ def main():
     dist.init_process_group("nccl")
     assert dist.get_world_size() == 8
     ws = deep_gemm.get_workspace_for_all_gather_gemm(
-        dist.group.WORLD, max(args.ms), 7168
+        dist.group.WORLD, max(args.ms), 7168, mode="channelwise" if args.fp8 else "bf16"
     )
     try:
         with (
@@ -192,6 +239,7 @@ def main():
                                 dict(
                                     device=torch.cuda.get_device_name(),
                                     package=deep_gemm.__file__,
+                                    dtype="float8_e4m3fn" if args.fp8 else "bfloat16",
                                     validation="PASS",
                                     results=results,
                                 ),

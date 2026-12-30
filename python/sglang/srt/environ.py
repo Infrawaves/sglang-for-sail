@@ -2263,6 +2263,8 @@ class Envs:
     SGLANG_K3_SP_ATTN_RES = EnvBool(False)
     # Fuse the attention-input gather and BF16 projection on PPU prefill.
     SGLANG_K3_SP_GEMM_FUSION = EnvBool(False)
+    # Convert selected Kimi-K3 prefill projections from BF16 to E4M3 on PPU.
+    SGLANG_K3_FP8_GEMM = EnvBool(False)
     # Merge the router gate and routed_expert_down_proj weights so the K3 MoE
     # front reads hidden_states once, and run the top-k plus the bf16 cast in one
     # epilogue kernel. See kernels/ops/moe/moe_front.py. Default on.

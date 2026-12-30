@@ -387,13 +387,37 @@ def rank_major_act(
     return out.view(rows, world_size * shard)
 
 
+def _fp8_shared_shard(mlp, group):
+    from sglang.srt.layers.quantization.fp8_utils import sglang_per_token_quant_fp8
+
+    # At load time, change down from [hidden, K / TP] to [hidden / TP, K]
+    # so each output channel gets one scale over its full row. Gate/up
+    # already owns complete rows. CE can then gather both weights in NT order.
+    world = group.world_size
+    down = mlp.down_proj.weight.data
+    hidden, shard = down.shape
+    pieces = torch.empty_like(down)
+    dist.all_to_all_single(pieces, down, group=group.device_group)
+    down = pieces.view(world, hidden // world, shard).transpose(0, 1)
+    gate, gate_scale = sglang_per_token_quant_fp8(mlp.gate_up_proj.weight.data)
+    down, down_scale = sglang_per_token_quant_fp8(down.reshape(-1, world * shard))
+
+    def gather_scale(scale):
+        # Keep all scales on each rank so prefetch only gathers the FP8 weights.
+        full = scale.new_empty((scale.size(0) * world, 1))
+        dist.all_gather_into_tensor(full, scale, group=group.device_group)
+        return full
+
+    return gate, down, gather_scale(gate_scale), gather_scale(down_scale)
+
+
 class PcclSharedWeightStream:
     """SharedWeightStream for PPU: each layer is staged by two zero-SM PCCL
     CE AllGathers (pcclAllGatherCe) of rank-major shards. The IPC pulls of
     SharedWeightStream assume a full mesh; PPU's 2x4 topology needs PCCL's
     two-stage CE AllGather to reach the peers without a direct link."""
 
-    def __init__(self, *, mlps: List[torch.nn.Module], group):
+    def __init__(self, *, mlps: List[torch.nn.Module], group, use_fp8_gemm=False):
         from sglang.srt.utils.cuda_vmm_utils import tensor_from_pointer
 
         hidden, shard, dtype, device = _shard_geometry(mlps)
@@ -405,16 +429,33 @@ class PcclSharedWeightStream:
         self._comm = comm
         self._world_size = world_size = group.world_size
         block = shard * hidden
+        self.use_fp8_gemm = use_fp8_gemm
+        if use_fp8_gemm:
+            from sglang.srt.layers.quantization.w8a8_fp8 import (
+                PpuChannelwiseFp8LinearMethod,
+            )
+
+            dtype = torch.float8_e4m3fn
+            self._fp8_linear = PpuChannelwiseFp8LinearMethod()
+            self._fp8_scales = []
         # Plain allocation: AllGather send buffers need no symmetric window.
         pool = torch.empty(3 * block * len(mlps), dtype=dtype, device=device)
         self._slots = []
-        # The pool replaces the module parameters, so the activation path and
-        # weight reloads keep working on the same storage; down is kept as the
-        # transposed view of its contiguous down^T shard.
+        # BF16 stores down transposed in the pool and reuses the TP weights.
+        # FP8 stores complete output channels and keeps BF16 for small batches.
         for slot, mlp in enumerate(mlps):
             gate_up, down_t = rank_major_slot_views(
                 pool, slot=slot, shard=shard, hidden=hidden
             )
+            if use_fp8_gemm:
+                gate, down, scale_gate, scale_down = _fp8_shared_shard(mlp, group)
+                gate_up.copy_(gate)
+                down_t.view_as(down).copy_(down)
+                self._fp8_scales.append((scale_gate, scale_down))
+                self._slots.append(
+                    (gate_up.view(torch.uint8), down_t.view(torch.uint8))
+                )
+                continue
             gate_up.copy_(mlp.gate_up_proj.weight.data)
             down_t.copy_(mlp.down_proj.weight.data.t())
             mlp.gate_up_proj.weight.data = gate_up
@@ -438,9 +479,14 @@ class PcclSharedWeightStream:
         )
         self._staging_gate_up = staging[: 2 * full * hidden].view(2 * full, hidden)
         self._staging_down_t = staging[2 * full * hidden :].view(full, hidden)
-        # Stand-ins for the linear layers: quant_method.apply only reads .weight.
         self._gate_up = SimpleNamespace(weight=self._staging_gate_up)
-        self._down = SimpleNamespace(weight=self._staging_down_t.t())
+        if use_fp8_gemm:
+            self._down = SimpleNamespace(weight=self._staging_down_t.view(hidden, full))
+            # PCCL moves bytes. The two linear layers keep the E4M3 views.
+            self._staging_gate_up = self._staging_gate_up.view(torch.uint8)
+            self._staging_down_t = self._staging_down_t.view(torch.uint8)
+        else:
+            self._down = SimpleNamespace(weight=self._staging_down_t.t())
         self._copy_stream = torch.cuda.Stream()
         # Slot whose AllGathers are queued on the copy stream, not yet acquired.
         self._pending_slot: Optional[int] = None
@@ -473,12 +519,17 @@ class PcclSharedWeightStream:
         """Make the current stream wait until ``slot`` is staged."""
         self.prefetch(slot)
         torch.cuda.current_stream().wait_stream(self._copy_stream)
+        if self.use_fp8_gemm:
+            self._gate_up.weight_scale, self._down.weight_scale = self._fp8_scales[slot]
         self._pending_slot = None
 
     def forward(self, mlp: torch.nn.Module, hidden_states: torch.Tensor):
         """Full-width shared MLP on the staged weights (call after acquire)."""
-        gate_up = mlp.gate_up_proj.quant_method.apply(
-            layer=self._gate_up, x=hidden_states
-        )
+        if self.use_fp8_gemm:
+            gate_method = down_method = self._fp8_linear
+        else:
+            gate_method = mlp.gate_up_proj.quant_method
+            down_method = mlp.down_proj.quant_method
+        gate_up = gate_method.apply(layer=self._gate_up, x=hidden_states)
         act = rank_major_act(gate_up, mlp.act_fn, world_size=self._world_size)
-        return mlp.down_proj.quant_method.apply(layer=self._down, x=act)
+        return down_method.apply(layer=self._down, x=act)

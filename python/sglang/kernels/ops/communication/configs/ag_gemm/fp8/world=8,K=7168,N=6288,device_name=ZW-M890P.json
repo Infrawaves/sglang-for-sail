@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "match": {
+    "device_name": "ZW-M890P",
+    "world_size": 8,
+    "k": 7168,
+    "n": 6288,
+    "dtype": "float8_e4m3fn"
+  },
+  "selection": {
+    "rule": "floor_m",
+    "fallback": "baseline"
+  },
+  "source": {
+    "device": "ZW-M890P",
+    "gpus_per_node": 8,
+    "consumer": "KDA merged input projection",
+    "note": "CP8, DG_FP8_CHANNELWISE_PROMOTION=0. AttnResidual and KDA tail included. PCCL + interleave + FP8 vs quantize + TwoStage CE + FP8 interleaved. Use CE only when faster in both runs."
+  },
+  "validation": {
+    "shared_workspace_gpu_validated": true,
+    "note": "Changed inputs and replayed all three CUDA graphs per path on every rank."
+  },
+  "configs": {
+    "1024": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        292.027,
+        291.651
+      ],
+      "fused_us": [
+        279.146,
+        278.285
+      ]
+    },
+    "2048": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        530.253,
+        530.062
+      ],
+      "fused_us": [
+        438.488,
+        438.054
+      ]
+    },
+    "4096": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        936.781,
+        936.748
+      ],
+      "fused_us": [
+        702.399,
+        702.691
+      ]
+    },
+    "8192": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        1734.233,
+        1732.527
+      ],
+      "fused_us": [
+        1277.619,
+        1276.384
+      ]
+    },
+    "8200": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        1793.548,
+        1792.06
+      ],
+      "fused_us": [
+        1541.283,
+        1526.462
+      ]
+    },
+    "12288": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        2542.034,
+        2540.592
+      ],
+      "fused_us": [
+        1891.95,
+        1894.899
+      ]
+    },
+    "16384": {
+      "mode": "ce",
+      "enabled": true,
+      "status": "measured",
+      "baseline_us": [
+        3398.354,
+        3397.766
+      ],
+      "fused_us": [
+        2537.235,
+        2531.228
+      ]
+    }
+  }
+}

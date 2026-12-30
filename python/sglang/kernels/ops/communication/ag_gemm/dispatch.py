@@ -23,11 +23,10 @@ class DispatchTable(NamedTuple):
 
 
 def load_dispatch_table(
-    world_size: int, k: int, n: int, device_name: str
+    world_size: int, k: int, n: int, device_name: str, *, use_fp8_gemm: bool = False
 ) -> DispatchTable | None:
-    path = (
-        _CONFIG_DIR / f"world={world_size},K={k},N={n},device_name={device_name}.json"
-    )
+    directory = _CONFIG_DIR / "fp8" if use_fp8_gemm else _CONFIG_DIR
+    path = directory / f"world={world_size},K={k},N={n},device_name={device_name}.json"
     if not path.is_file():
         return None
     with path.open() as f:
