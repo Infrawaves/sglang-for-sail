@@ -56,6 +56,7 @@ class TestK3AgGemm(CustomTestCase):
         x = torch.ones(2, 4)
         local = torch.empty_like(x)
         full = torch.ones(16, 4)
+        gather.manager.use_fp8_gemm = False
         gather.prepare.return_value.local_input = local
         gather.gather.return_value = full
         bank.current = Mock(block_residual=x, num_valid_blocks=1)
@@ -66,7 +67,13 @@ class TestK3AgGemm(CustomTestCase):
         self.assertIs(residual, x)
         self.assertIs(bank.current.forward.call_args.kwargs["out"], local)
         gather.prepare.assert_called_once_with(x, batch)
-        gather.gather.assert_called_once_with(gather.prepare.return_value)
+        gather.gather.assert_called_once_with(gather.prepare.return_value, local)
+
+        gather.manager.use_fp8_gemm = True
+        gather.gather.reset_mock()
+        entry.prepare(x, None, batch, None)
+        self.assertIsNone(bank.current.forward.call_args.kwargs["out"])
+        gather.gather.assert_called_once_with(gather.prepare.return_value, local)
 
     def test_tp_stage_preserves_fallback_gather(self):
         layers = {
@@ -108,6 +115,91 @@ class TestK3AgGemm(CustomTestCase):
         batch.forward_mode = kimi_k3.ForwardMode.DECODE
         self.assertIsNone(gather.prepare(x, batch))
         manager.projection.assert_not_called()
+
+    def test_fp8_bfa_rows_and_scales_follow_projection_layout(self):
+        def projection(rows, value):
+            return SimpleNamespace(
+                weight=torch.full((rows, 8), value).to(torch.float8_e4m3fn),
+                weight_scale=torch.full((rows, 1), value, dtype=torch.float32),
+                quant_method=kimi_k3.PpuChannelwiseFp8LinearMethod(),
+            )
+
+        for merged in (False, True):
+            attn = SimpleNamespace(
+                use_fused_input_projection=merged,
+                fused_qkvg_proj=projection(12, 2),
+                f_a_proj=projection(2, 3),
+                b_proj=projection(1, 4),
+                f_b_proj=SimpleNamespace(weight=torch.ones(3, 2)),
+            )
+            self.assertTrue(kimi_k3.KimiK3DeltaAttention._merge_scaled_bfa_weights(attn))
+            rows = ([2] * 12 if merged else []) + [3, 3, 4]
+            padding = (16 if merged else 8) - len(rows)
+            self.assertEqual(attn._bfa_w[:, 0].float().tolist(), rows + [0] * padding)
+            self.assertEqual(attn._bfa_scale[:, 0].tolist(), rows + [1] * padding)
+            self.assertEqual((attn._bfa_fa_size, attn._bfa_b_size), (2, 1))
+
+    def test_fp8_cp_split_reuses_gathered_input(self):
+        local = torch.ones((2, 8), dtype=torch.bfloat16)
+        group = SimpleNamespace(world_size=2, rank_in_group=1)
+        manager = fusion.K3SPAgGemmFusionManager(
+            group, TokenAxis.ATTN_CP, 8, use_fp8_gemm=True
+        )
+        attn = SimpleNamespace(
+            use_fused_input_projection=False,
+            fused_qkvg_proj=SimpleNamespace(
+                weight=torch.empty((4, 8), dtype=torch.float8_e4m3fn),
+                weight_scale=torch.ones(4, 1),
+            ),
+            _bfa_w=torch.empty((2, 8), dtype=torch.float8_e4m3fn),
+            _bfa_scale=torch.ones(2, 1),
+        )
+        projection = Mock(side_effect=lambda rhs, out: out.fill_(7))
+        boundary = fusion.FusedAttnInputGather(manager, attn, is_kda=True)
+        dense = Mock(side_effect=lambda lhs, rhs, out, cp_size: out.fill_(3))
+        try:
+            with (
+                patch.dict("sys.modules", deep_gemm=SimpleNamespace(fp8_gemm_nt=dense)),
+                patch(
+                    "sglang.kernels.ops.quantization.quant_fp8_packet.quant_fp8_packet"
+                ) as pack,
+            ):
+                full = boundary.gather(projection, local)
+            pack.assert_called_once_with(
+                local,
+                projection.local_packet,
+                projection.epoch_state,
+                1,
+                2,
+                projection.workspace.num_sms,
+                projection.ready_chunks,
+            )
+            qkvg, bfa = fusion.fused_input_projection(full)
+            self.assertIs(full, qkvg)
+            self.assertEqual(full.shape, (4, 4))
+            self.assertTrue((full == 7).all())
+            self.assertTrue((bfa == 3).all())
+            dense.assert_called_once_with(
+                projection.gathered_input, (attn._bfa_w, attn._bfa_scale), bfa, cp_size=2
+            )
+            self.assertEqual(fusion.fused_input_projection(local), (None, None))
+        finally:
+            fusion.clear_fused_qkv_projection()
+
+    def test_fp8_cp_uses_its_own_plan_and_exact_rows(self):
+        manager = fusion.K3SPAgGemmFusionManager(
+            None, TokenAxis.ATTN_CP, 64, use_fp8_gemm=True
+        )
+        manager.workspace = Mock(num_max_rows=4096)
+        manager.dispatch_tables[128] = DispatchTable((1024,), ("ce",))
+        with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+            self.assertIsNone(manager.projection(512, 128))
+            p = manager.projection(1032, 128)
+            self.assertIs(manager.projection(1032, 128), p)
+        manager.workspace.prepare_fp8_projection.assert_called_once_with(
+            1032, 128, interleave=True
+        )
+        manager.workspace.prepare_bf16_projection.assert_not_called()
 
     def test_regular_cp_tail_is_trimmed_after_projection(self):
         x = torch.randn(16, 4)

@@ -1,4 +1,4 @@
-"""Kimi-K3 attention-input AllGather + BF16 projection on PPU."""
+"""Kimi-K3 attention-input AllGather + BF16 or E4M3 projection on PPU."""
 
 from __future__ import annotations
 
@@ -21,16 +21,21 @@ logger = logging.getLogger(__name__)
 class FusedQKVProjOutput(NamedTuple):
     hidden_states: torch.Tensor
     output: torch.Tensor
+    bfa: torch.Tensor | None = None
 
 
 _FUSED_QKV_PROJECTION = ContextVar("k3_fused_qkv_projection", default=None)
 
 
-def fused_qkv_projection(hidden_states: torch.Tensor):
+def fused_input_projection(hidden_states: torch.Tensor):
     fused = _FUSED_QKV_PROJECTION.get()
     if fused is not None and hidden_states is fused.hidden_states:
-        return fused.output
-    return None
+        return fused.output, fused.bfa
+    return None, None
+
+
+def fused_qkv_projection(hidden_states: torch.Tensor):
+    return fused_input_projection(hidden_states)[0]
 
 
 def clear_fused_qkv_projection():
@@ -40,8 +45,9 @@ def clear_fused_qkv_projection():
 class K3SPAgGemmFusionManager:
     """One symmetric workspace shared by this model's attention layers."""
 
-    def __init__(self, group, token_axis: TokenAxis, hidden_size: int):
+    def __init__(self, group, token_axis: TokenAxis, hidden_size: int, *, use_fp8_gemm=False):
         self.group = group
+        self.use_fp8_gemm = use_fp8_gemm
         self.token_axis = token_axis
         self.hidden_size = hidden_size
         self.workspace = None
@@ -68,7 +74,10 @@ class K3SPAgGemmFusionManager:
             )
         with torch.inference_mode(False), torch.cuda.device(self.group.device):
             self.workspace = deep_gemm.get_workspace_for_all_gather_gemm(
-                self.group.device_group, capacity, self.hidden_size
+                self.group.device_group,
+                capacity,
+                self.hidden_size,
+                mode="channelwise" if self.use_fp8_gemm else "bf16",
             )
         logger.info(
             "K3 AG + GEMM prepared for %s, %d ranks, %d tokens",
@@ -87,7 +96,7 @@ class K3SPAgGemmFusionManager:
                 .replace("/", "_")
             )
             self.dispatch_tables[n] = load_dispatch_table(
-                self.group.world_size, self.hidden_size, n, device
+                self.group.world_size, self.hidden_size, n, device, use_fp8_gemm=self.use_fp8_gemm
             )
         table = self.dispatch_tables[n]
         return None if table is None else table.select(m)
@@ -106,7 +115,13 @@ class K3SPAgGemmFusionManager:
                 self._projections[key] = None
                 return None
             with torch.inference_mode(False):
-                self._projections[key] = self.workspace.prepare_bf16_projection(
+                # Note: Only support fp8 and bf16 ag+gemm fuse kernel.
+                prepare = (
+                    self.workspace.prepare_fp8_projection
+                    if self.use_fp8_gemm
+                    else self.workspace.prepare_bf16_projection
+                )
+                self._projections[key] = prepare(
                     m, n, interleave=self.token_axis is TokenAxis.ATTN_CP
                 )
         return self._projections[key]
@@ -117,6 +132,17 @@ class FusedAttnInputGather:
         self.manager = manager
         self.attn = attn
         self.is_kda = is_kda
+
+    def _fp8_weight(self):
+        # Note: currently only support fp8 gemm in kda
+        # TODO(zhangmj): quantize bf16 gemm of mla layer
+        attn = self.attn
+        if attn._bfa_scale is None or attn._bfa_w.dtype != torch.float8_e4m3fn:
+            return None
+        if attn.use_fused_input_projection:
+            return attn._bfa_w, attn._bfa_scale
+        qkvg = attn.fused_qkvg_proj
+        return qkvg.weight, qkvg.weight_scale
 
     def _weight(self):
         # The merged buffer is installed after layer construction, during load.
@@ -161,6 +187,10 @@ class FusedAttnInputGather:
                 or not 0 < meta.total_seq_lens <= m
             ):
                 return None
+        if self.is_kda and self.manager.use_fp8_gemm:
+            rhs = self._fp8_weight()
+            return None if rhs is None else self.manager.projection(m, rhs[0].size(0))
+
         # Reuse the dense safety checks. Only the AG table decides whether
         # to fuse: the dense table measures a different pair of operations.
         from sglang.srt.layers.quantization.unquant import (
@@ -182,7 +212,50 @@ class FusedAttnInputGather:
                 return None
         return self.manager.projection(m, weight.shape[0])
 
-    def gather(self, projection):
+    def _gather_fp8(self, projection, local):
+        """Project CP-sharded BF16 tokens and cache the result in sequence order."""
+        import deep_gemm
+
+        from sglang.kernels.ops.quantization.quant_fp8_packet import quant_fp8_packet
+
+        group = self.manager.group
+        attn = self.attn
+        rhs = self._fp8_weight()
+        m = local.size(0) * group.world_size
+        output = local.new_empty((m, rhs[0].size(0)))
+        # Pack directly into DeepGEMM's symmetric buffer. The projection
+        # gathers FP8 packets and writes its BF16 output in CP sequence order.
+        quant_fp8_packet(
+            local,
+            projection.local_packet,
+            projection.epoch_state,
+            group.rank_in_group,
+            group.world_size,
+            projection.workspace.num_sms,
+            projection.ready_chunks,
+        )
+        projection(rhs, output)
+
+        bfa = None
+        if not attn.use_fused_input_projection:
+            # QKVG has already gathered every token. Reuse the same packets
+            # for this rank's [f_a | beta] weights before the next collective.
+            bfa = local.new_empty((m, attn._bfa_w.size(0)))
+            deep_gemm.fp8_gemm_nt(
+                projection.gathered_input,
+                (attn._bfa_w, attn._bfa_scale),
+                bfa,
+                cp_size=group.world_size,
+            )
+
+        # FP8 has no global BF16 input. The projection itself carries the
+        # gathered row count and identifies this boundary's result.
+        _FUSED_QKV_PROJECTION.set(FusedQKVProjOutput(output, output, bfa))
+        return output
+
+    def gather(self, projection, local):
+        if self.manager.use_fp8_gemm:
+            return self._gather_fp8(projection, local)
         x = projection.gathered_input
         weight = self._weight()
         output = x.new_empty((x.shape[0], weight.shape[0]))

@@ -127,8 +127,12 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
+from sglang.srt.layers.quantization.fp8_utils import (
+    block_quant_dequant,
+    sglang_per_token_quant_fp8,
+)
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
+from sglang.srt.layers.quantization.w8a8_fp8 import PpuChannelwiseFp8LinearMethod
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -1216,7 +1220,11 @@ class KimiK3MoE(nn.Module):
             )
         return build_precomputed_topk_output(w, i, cfg, self.layer_idx), routed
 
-    def _ep_front_overlap(self, hidden_states: torch.Tensor):
+    def _ep_front_overlap(
+        self,
+        hidden_states: torch.Tensor,
+        pre_quant_latent_down_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ):
         """Overlap the exact fp32 gate+top-k with the latent down projection.
 
         The side stream is joined before returning. It is then free for the
@@ -1250,7 +1258,12 @@ class KimiK3MoE(nn.Module):
             router_logits = self.gate(hidden_states)
             topk_output = self.topk(hidden_states, router_logits)
 
-        routed_input, _ = self.routed_expert_down_proj(hidden_states)
+        # Latent down and shared gate/up reuse (E4M3, scales). The router reads BF16.
+        routed_input, _ = self.routed_expert_down_proj(
+            hidden_states
+            if pre_quant_latent_down_input is None
+            else pre_quant_latent_down_input
+        )
         current_stream.wait_stream(self.alt_stream)
         # No record_stream on the top-k tensors (see _forward_unfused): every
         # later alt_stream allocation follows an alt.wait_stream(current).
@@ -1430,9 +1443,23 @@ class KimiK3MoE(nn.Module):
             hidden_states.shape[0] < self._shared_weight_stream_min_rows
         ):
             weight_stream = None
+        pre_quant_input = None
         if weight_stream is not None:
             # No-op if attention already queued this slot.
             weight_stream.prefetch(self._shared_weight_slot)
+            # Quantize once for latent down and shared gate/up. The router
+            # still reads BF16, and the shared stream joins before return.
+            if (
+                _is_sail
+                and weight_stream.use_fp8_gemm
+                and self.use_latent_moe
+                and isinstance(
+                    self.routed_expert_down_proj.quant_method,
+                    PpuChannelwiseFp8LinearMethod,
+                )
+            ):
+                pre_quant_input = sglang_per_token_quant_fp8(hidden_states.contiguous())
+        front_input = hidden_states if pre_quant_input is None else pre_quant_input
         # Nothing in this MoE block is record_stream'd (except the NPU
         # fine-grained path, which never uses symm mem). Under --enable-symm-mem
         # the Shared MLP output (down_proj) and the top-k tensors are allocated
@@ -1490,7 +1517,7 @@ class KimiK3MoE(nn.Module):
                 self.alt_stream.wait_stream(current_stream)
                 with torch.cuda.stream(self.alt_stream):
                     shared_output = weight_stream.forward(
-                        self.shared_experts, hidden_states
+                        self.shared_experts, front_input
                     )
                     shared_event = self.alt_stream.record_event()
             elif self._shared_experts_side_comm:
@@ -1600,7 +1627,9 @@ class KimiK3MoE(nn.Module):
         # kernels/ops/moe/moe_front.py.
         routed_input = self._ep_front(hidden_states)
         if routed_input is None and not fine_grained_overlap:
-            routed_input = self._ep_front_overlap(hidden_states)
+            routed_input = self._ep_front_overlap(
+                hidden_states, pre_quant_latent_down_input=pre_quant_input
+            )
         topk_output = None
         if routed_input is not None:
             topk_output, routed_input = routed_input
@@ -1643,7 +1672,7 @@ class KimiK3MoE(nn.Module):
                 # materialize its shape-only result without launching GEMM.
                 routed_input = hidden_states.new_empty((0, self.moe_hidden_size))
             else:
-                routed_input, _ = self.routed_expert_down_proj(hidden_states)
+                routed_input, _ = self.routed_expert_down_proj(front_input)
         expert_output = run_experts(routed_input, topk_output)
         if expert_output.shape[0] == 0:
             # The EP combine returns one row per source token.  Keep the
@@ -2512,8 +2541,11 @@ class KimiK3DeltaAttention(nn.Module):
             # is above the token threshold.
             self._bfa_f_b_w = self.f_b_proj.weight
             return
-        if self.use_fused_input_projection and self._merge_scaled_bfa_weights():
-            return
+        if self.use_fused_input_projection or isinstance(
+            self.fused_qkvg_proj.quant_method, PpuChannelwiseFp8LinearMethod
+        ):
+            if self._merge_scaled_bfa_weights():
+                return
         if self.use_fused_input_projection:
             mods = [self.fused_qkvg_proj, self.f_a_proj, self.b_proj]
             pad_rows_to = 16
@@ -2604,6 +2636,24 @@ class KimiK3DeltaAttention(nn.Module):
         from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
 
         modules = [self.fused_qkvg_proj, self.f_a_proj, self.b_proj]
+        if all(
+            isinstance(mod.quant_method, PpuChannelwiseFp8LinearMethod)
+            for mod in modules
+        ):
+            # PPU weights are [N, K]. Keep one scale per merged output row,
+            # including a unit scale for each zero row added for alignment.
+            if not self.use_fused_input_projection:
+                modules = modules[1:]
+                self._bfa_f_b_w = self.f_b_proj.weight
+            self._bfa_w, sizes = _merge_weights_as_views(
+                modules, pad_rows_to=16 if self.use_fused_input_projection else 8
+            )
+            scales = [mod.weight_scale for mod in modules]
+            self._bfa_scale = torch.nn.functional.pad(
+                torch.cat(scales), (0, 0, 0, self._bfa_w.shape[0] - sum(sizes)), value=1
+            )
+            self._bfa_fa_size, self._bfa_b_size = sizes[-2:]
+            return True
         for layer in modules:
             if (
                 not isinstance(layer.quant_method, W8A8Fp8LinearMethod)
@@ -2760,24 +2810,31 @@ class KimiK3DeltaAttention(nn.Module):
         if self.use_full_rank_gate:
             if self._bfa_scale is not None and hidden_states.dtype == torch.bfloat16:
                 from sglang.srt.layers.deep_gemm_wrapper import gemm_nt_f8f8bf16
-                from sglang.srt.layers.quantization.fp8_utils import (
-                    sglang_per_token_quant_fp8,
-                )
 
-                fused = hidden_states.new_empty(
-                    (hidden_states.shape[0], self._bfa_w.shape[0])
-                )
-                gemm_nt_f8f8bf16(
-                    sglang_per_token_quant_fp8(hidden_states),
-                    (self._bfa_w, self._bfa_scale),
-                    fused,
-                )
+                fused, bfa = k3_sp_gemm_fusion.fused_input_projection(hidden_states)
+                if fused is None:
+                    # The serial path also quantizes once for both projections.
+                    x = sglang_per_token_quant_fp8(hidden_states)
+                    if not self.use_fused_input_projection:
+                        fused = self.fused_qkvg_proj(x)[0]
+                    bfa = hidden_states.new_empty(
+                        (hidden_states.shape[0], self._bfa_w.shape[0])
+                    )
+                    gemm_nt_f8f8bf16(x, (self._bfa_w, self._bfa_scale), bfa)
+                    if self.use_fused_input_projection:
+                        fused = bfa
                 qkv_end, qkvg_end = self.split_sizes[0], sum(self.split_sizes)
-                f_a_end = qkvg_end + self._bfa_fa_size
-                forget_gate = self.f_b_proj(fused[:, qkvg_end:f_a_end].contiguous())[0]
+                if self.use_fused_input_projection:
+                    bfa = fused[:, qkvg_end:]
+                    f_a = bfa[:, : self._bfa_fa_size].contiguous()
+                    forget_gate = self.f_b_proj(f_a)[0]
+                else:
+                    from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm as gemm
+
+                    forget_gate = gemm(bfa[:, : self._bfa_fa_size], self._bfa_f_b_w)
                 return (
                     fused[:, :qkv_end],
-                    fused[:, f_a_end : f_a_end + self._bfa_b_size],
+                    bfa[:, self._bfa_fa_size : self._bfa_fa_size + self._bfa_b_size],
                     forget_gate,
                     fused[:, qkv_end:qkvg_end],
                 )
@@ -3689,8 +3746,9 @@ class KimiK3DecoderLayer(nn.Module):
             if projection is None:
                 hidden_states = shard.all_gather(hidden_states)
             else:
-                projection.local_input.copy_(hidden_states)
-                hidden_states = gather.gather(projection)
+                if not gather.manager.use_fp8_gemm:
+                    projection.local_input.copy_(hidden_states)
+                hidden_states = gather.gather(projection, hidden_states)
         try:
             hidden_states = self._run_self_attn(
                 hidden_states, positions, forward_batch, zero_allocator
@@ -3904,7 +3962,10 @@ class KimiK3LinearModel(nn.Module):
         ):
             return None
         return k3_sp_gemm_fusion.K3SPAgGemmFusionManager(
-            group, axis, self.config.hidden_size
+            group,
+            axis,
+            self.config.hidden_size,
+            use_fp8_gemm=axis is TokenAxis.ATTN_CP and envs.SGLANG_K3_FP8_GEMM.get(),
         )
 
     def forward(
@@ -4621,6 +4682,8 @@ class KimiK3LinearForCausalLM(nn.Module):
         for layer in self.model.layers:
             if isinstance(layer, PPMissingLayer):
                 continue
+            if _is_sail and envs.SGLANG_K3_FP8_GEMM.get():
+                self._prepare_fp8_projections(layer)
             if isinstance(layer.mlp, KimiK3MoE):
                 layer.mlp._merge_front_weights()
                 if layer.mlp._use_mega_moe:
@@ -4666,6 +4729,24 @@ class KimiK3LinearForCausalLM(nn.Module):
             ):
                 rank0_log("Precompiled the Kimi-K3 KDA prefill kernel.")
             break
+
+    def _prepare_fp8_projections(self, layer) -> None:
+        convert = PpuChannelwiseFp8LinearMethod.from_bf16
+        attn, mlp = layer.self_attn, layer.mlp
+        convert(attn.o_proj)
+        if isinstance(attn, KimiK3DeltaAttention) and attn.use_full_rank_gate:
+            for proj in (attn.fused_qkvg_proj, attn.f_a_proj, attn.b_proj):
+                convert(proj)
+        elif isinstance(attn, KimiK3MLAAttention) and attn.use_output_gate:
+            convert(attn.g_proj)
+
+        if isinstance(mlp, KimiK3MoE):
+            if mlp.use_latent_moe:
+                convert(mlp.routed_expert_down_proj)
+                convert(mlp.routed_expert_up_proj)
+        else:
+            convert(mlp.gate_up_proj)
+            convert(mlp.down_proj)
 
     def _setup_shared_weight_stream(self) -> None:
         """Move the local MoE layers' shared-expert shards into one IPC pool and
@@ -4723,7 +4804,9 @@ class KimiK3LinearForCausalLM(nn.Module):
         # PPU is not a full mesh (two 4-card groups), so the IPC pulls from
         # every peer become PCCL CE AllGathers routed over its topology.
         stream = (
-            PcclSharedWeightStream(mlps=mlps, group=group)
+            PcclSharedWeightStream(
+                mlps=mlps, group=group, use_fp8_gemm=envs.SGLANG_K3_FP8_GEMM.get()
+            )
             if _is_sail
             else SharedWeightStream(
                 mlps=mlps,

@@ -191,7 +191,7 @@ class AttnBankState:
         projection = gather.prepare(contribution, forward_batch)
         if projection is None:
             return None
-        _, residual = bank.forward(
+        local, residual = bank.forward(
             contribution,
             residual,
             self.attn_score_proj,
@@ -199,9 +199,9 @@ class AttnBankState:
             norm,
             rows=_bank_rows(bank, contribution),
             write=self.writes_block,
-            out=projection.local_input,
+            out=None if gather.manager.use_fp8_gemm else projection.local_input,
         )
-        normed = gather.gather(projection)
+        normed = gather.gather(projection, local)
         return normed, None if self.writes_block else residual
 
     def residual_ops(self) -> LayerResidualOps:
