@@ -22,7 +22,11 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from sglang.srt.configs.model_config import get_dsa_mtp_topk_width, is_deepseek_dsa
+from sglang.srt.configs.model_config import (
+    get_dsa_mtp_topk_width,
+    is_deepseek_dsa,
+    is_kimi_k31,
+)
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import GroupCoordinator
@@ -172,8 +176,16 @@ def get_qsa_pending_state_indices(req: Req) -> np.ndarray:
     return np.array([int(req_pool_idx)], dtype=np.int32)
 
 
-def should_bypass_dsa_cp_prefix_cache(*, is_dsa: bool = True) -> bool:
+def should_bypass_dsa_cp_prefix_cache(*, is_dsa: bool = True, hf_config=None) -> bool:
     """Whether PD DSA prefill CP must bypass the legacy radix cache."""
+    # K3.1 interleave gathers DSA KV and index keys in sequence order before
+    # caching. Each TP rank also owns its KDA head shard across requests.
+    if (
+        is_kimi_k31(hf_config)
+        and get_parallel().enable_cp_tp_group_sharing
+        and not get_parallel().enable_kv_cache_sharding
+    ):
+        return False
     return (
         is_dsa
         and get_disagg().disaggregation_mode != "null"

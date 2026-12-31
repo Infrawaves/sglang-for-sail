@@ -363,7 +363,9 @@ def build_kv_cache(
 
     retraction_backup = resolve_decode_retraction_backup(tp_worker=tp_worker)
 
-    bypass_dsa_cp_prefix_cache = should_bypass_dsa_cp_prefix_cache(is_dsa=is_dsa)
+    bypass_dsa_cp_prefix_cache = should_bypass_dsa_cp_prefix_cache(
+        is_dsa=is_dsa, hf_config=model_config.hf_config
+    )
     disable_radix_cache = (
         get_memory().disable_radix_cache
         or (model_config.is_multimodal and uses_transformers_backend)

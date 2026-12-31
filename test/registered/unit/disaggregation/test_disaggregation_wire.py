@@ -58,6 +58,7 @@ from sglang.srt.disaggregation.utils import (
     poll_and_all_reduce_attn_cp_tp_group,
     poll_and_all_reduce_with_staging,
     setup_state_kv_args,
+    should_bypass_dsa_cp_prefix_cache,
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
 )
@@ -934,6 +935,30 @@ class TestPollCollectives(CustomTestCase):
 
 
 class TestCPReplicatedStateTransfer(unittest.TestCase):
+    def test_kimi_cp_tp_prefix_cache(self):
+        kimi = "KimiK31ForConditionalGeneration"
+        glm = "Glm5NextForConditionalGeneration"
+        for arch, sharing, sharded, bypass in [
+            (kimi, True, False, False),
+            (kimi, False, False, True),
+            (kimi, True, True, True),
+            (glm, True, False, True),
+        ]:
+            with self.subTest(arch=arch, sharing=sharing, sharded=sharded):
+                with get_context().override_server_args(
+                    disaggregation_mode="prefill",
+                    enable_prefill_cp=True,
+                    enable_cp_tp_group_sharing=sharing,
+                    enable_kv_cache_sharding=sharded,
+                ):
+                    self.assertEqual(
+                        should_bypass_dsa_cp_prefix_cache(
+                            is_dsa=True,
+                            hf_config=dict(architectures=[arch], index_topk=2048),
+                        ),
+                        bypass,
+                    )
+
     def test_only_nonzero_cp_ranks_without_layer_split_skip_state(self):
         # Under CP-TP group sharing each CP rank owns its own linear-attention
         # head shard, so no rank skips its state.
