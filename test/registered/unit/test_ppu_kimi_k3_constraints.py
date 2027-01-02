@@ -308,6 +308,16 @@ class TestFlashKDAStridedInputs(CustomTestCase):
     [
         ({}, [0, 64], None),
         ({"return_intermediate_states": False}, [0, 64], None),
+        (
+            {
+                "cache_offsets": True,
+                "extend_seq_lens_cpu": [96],
+                "return_intermediate_states": True,
+                "beta_is_raw": True,
+            },
+            [0, 96],
+            (0, 96),
+        ),
         ({"extend_seq_lens_cpu": [64]}, [0, 64], (0, 64)),
         ({"extend_seq_lens_cpu": [19]}, [0, 19], (0, 19)),
         ({"extend_seq_lens_cpu": [19, 45]}, [0, 19, 64], (0, 19, 64)),
@@ -416,6 +426,11 @@ def test_ppu_flashkda_dispatches_to_platform_operator(
         else None
     )
 
+    if extend_kwargs.get("return_intermediate_states"):
+        # Track the checkpoint after 64 tokens of the 96-token sequence.
+        extend_kwargs["track_state"] = torch.empty_like(ssm_states[:1])
+        extend_kwargs["track_chunk_idx"] = torch.tensor([1], dtype=torch.int32)
+
     def flashkda_mock(**kwargs):
         kwargs["out"].fill_(0.25)
         if "state_pool" in kwargs:
@@ -433,6 +448,7 @@ def test_ppu_flashkda_dispatches_to_platform_operator(
 
     with (
         patch.object(kda_flashkda, "is_sail", return_value=True),
+        patch.object(kda_flashkda, "get_device_sm", return_value=89),
         patch.object(kda_flashkda, "_load_flash_kda") as load_flash_kda,
         patch.object(
             torch.cuda, "is_current_stream_capturing", return_value=capturing
@@ -471,6 +487,11 @@ def test_ppu_flashkda_dispatches_to_platform_operator(
                 **extend_kwargs,
             )
 
+    if "track_state" in extend_kwargs:
+        output, h = output
+        assert h is None
+        for key in ("track_state", "track_chunk_idx"):
+            assert flashkda_fwd.call_args.kwargs[key] is extend_kwargs[key]
     assert isinstance(output, torch.Tensor)
     assert output.shape == q.shape
     assert torch.all(output == 0.25)
@@ -600,6 +621,7 @@ def test_ppu_flashkda_fallback_preserves_return_contract(
 
     with (
         patch.object(kda_flashkda, "is_sail", return_value=True),
+        patch.object(kda_flashkda, "get_device_sm", return_value=80),
         patch.object(kernel, "_flashkda_extend") as fused_extend,
         envs.SGLANG_SAIL_PLA_CUDA.override(pla_enabled),
         patch.object(kda_flashkda, "_pla_host_offsets") as build_offsets,

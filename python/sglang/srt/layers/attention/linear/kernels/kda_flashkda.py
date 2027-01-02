@@ -10,6 +10,7 @@ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
 from sglang.srt.utils import is_sail, logger
+from sglang.srt.utils.common import get_device_sm
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
@@ -132,8 +133,8 @@ class FlashKDAKernel(LinearAttnKernelBase):
     Requires an SM90+ GPU with the ``flash_kda`` package.
     """
 
-    # Tracked batches always take the Triton fallback, which forwards the
-    # fp32 snapshot arguments (see _triton_fallback).
+    # TC02 can save a selected chunk boundary directly into the FP32 track
+    # buffer. Requests for the full history still need the Triton kernel.
     supports_track_state_snapshot: bool = True
 
     def decode(
@@ -172,17 +173,23 @@ class FlashKDAKernel(LinearAttnKernelBase):
         beta_is_raw: bool = False,
         return_intermediate_states: bool = False,
         **kwargs,
-    ) -> torch.Tensor:
-        # The fused kernel cannot expose per-chunk states (h), which the mamba
-        # radix extra_buffer track path needs; route tracked batches through
-        # the Triton chunk_kda fallback instead of silently skipping the
-        # snapshot (that would corrupt prefix-cache restores).
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+        track_state = kwargs.get("track_state")
+        track_chunk_idx = kwargs.get("track_chunk_idx")
+        pla_snapshot = (
+            track_state is not None
+            and track_chunk_idx is not None
+            and is_sail()
+            and get_device_sm() == 89
+            and q.shape[-1] == 128
+        )
         reason = self._fallback_reason(
             lower_bound,
             is_spec_decode,
             query_start_loc,
             extend_seq_lens_cpu,
-            return_intermediate_states,
+            (return_intermediate_states or track_state is not None)
+            and not pla_snapshot,
         )
         if reason is not None:
             logger.info_once(
@@ -202,17 +209,11 @@ class FlashKDAKernel(LinearAttnKernelBase):
                 lower_bound=lower_bound,
                 beta_is_raw=beta_is_raw,
                 return_intermediate_states=return_intermediate_states,
-                track_state=kwargs.get("track_state"),
-                track_chunk_idx=kwargs.get("track_chunk_idx"),
+                track_state=track_state,
+                track_chunk_idx=track_chunk_idx,
             )
 
-        # Only reachable when return_intermediate_states is False (the True case
-        # is served by the Triton fallback above), so honor the (out) vs (out, h)
-        # return contract and hand back just the output tensor -- kda_nvidia and
-        # kda_ptx do the same. Wrapping into (out, None) here made non-track
-        # batches (track_ssm=False, which never unpack) receive a tuple and fail
-        # on `.shape` downstream (o_norm / fused_norm_gate).
-        return self._flashkda_extend(
+        output = self._flashkda_extend(
             q,
             k,
             v,
@@ -228,7 +229,10 @@ class FlashKDAKernel(LinearAttnKernelBase):
             extend_seq_lens_cpu=extend_seq_lens_cpu,
             req_pool_indices_cpu=kwargs.get("req_pool_indices_cpu"),
             pla_prefill_metadata=kwargs.get("pla_prefill_metadata"),
+            track_state=track_state,
+            track_chunk_idx=track_chunk_idx,
         )
+        return (output, None) if return_intermediate_states else output
 
     def _fallback_reason(
         self,
@@ -312,6 +316,8 @@ class FlashKDAKernel(LinearAttnKernelBase):
         extend_seq_lens_cpu: Optional[list] = None,
         req_pool_indices_cpu: Optional[torch.Tensor] = None,
         pla_prefill_metadata: Optional[ForwardMetadata] = None,
+        track_state: Optional[torch.Tensor] = None,
+        track_chunk_idx: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # Input shapes (varlen, B == 1, matching chunk_kda's contract):
         #   q, k = [1, packed_seq, H, K]   v = [1, packed_seq, HV, V]
@@ -351,6 +357,8 @@ class FlashKDAKernel(LinearAttnKernelBase):
                 extend_seq_lens_cpu=extend_seq_lens_cpu,
                 req_pool_indices_cpu=req_pool_indices_cpu,
                 pla_prefill_metadata=pla_prefill_metadata,
+                track_state=track_state,
+                track_chunk_idx=track_chunk_idx,
             )
 
         # cu_seqlens must be int64 for flash_kda (FLA casts to long).
@@ -417,6 +425,8 @@ class FlashKDAKernel(LinearAttnKernelBase):
         extend_seq_lens_cpu: Optional[list],
         req_pool_indices_cpu: Optional[torch.Tensor],
         pla_prefill_metadata: Optional[ForwardMetadata],
+        track_state: Optional[torch.Tensor] = None,
+        track_chunk_idx: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from pla.prefill.flashkdapro import flashkda_fwd
 
@@ -474,6 +484,10 @@ class FlashKDAKernel(LinearAttnKernelBase):
             initial_state = ssm_states[cache_indices].contiguous()
             final_state = torch.empty_like(initial_state)
             state_kwargs = dict(initial_state=initial_state, final_state=final_state)
+        if track_state is not None:
+            state_kwargs.update(
+                track_state=track_state, track_chunk_idx=track_chunk_idx
+            )
 
         out_buf = torch.empty_like(v, memory_format=torch.contiguous_format)
         flashkda_fwd(
