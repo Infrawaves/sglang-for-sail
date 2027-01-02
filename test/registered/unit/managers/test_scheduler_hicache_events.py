@@ -15,6 +15,10 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.schedule_batch import NextBatchPlan
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.observability.scheduler_stage_metrics import (
+    SchedulerStageMetricsRecorder,
+)
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -95,6 +99,8 @@ class TestSchedulerHiCacheEvents(unittest.TestCase):
 
     def test_pp_prefill_drains_before_admission(self):
         s = self.scheduler
+        s.spec_algorithm = SpeculativeAlgorithm.NONE
+        s.scheduler_stage_metrics = SchedulerStageMetricsRecorder(enabled=False)
         s.init_pp_loop_state = Mock()
         s.pp_loop_size = 1
         enter_scope(self, published_topology(pp_size=2))
@@ -104,7 +110,6 @@ class TestSchedulerHiCacheEvents(unittest.TestCase):
         s.ingest_requests = Mock(return_value=[])
         s.waiting_queue = []
         s.disagg_prefill_bootstrap_queue = SimpleNamespace(pop_bootstrapped=lambda: [])
-        s._pp_pd_get_prefill_transferred_ids = Mock(return_value=[])
         s._pp_commit_comm_work = Mock()
         s.get_new_batch_prefill = self.calls.admit
         # Stop the infinite loop at admission; no PP transport or GPU is needed.

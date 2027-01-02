@@ -620,6 +620,7 @@ class TestForwardPassMetrics(unittest.TestCase):
                 self.scheduler._fpm_publisher.metrics.clear()
                 timer, interval = DeviceTimer(), FakeInterval(9)
                 receiver = SchedulerPPMixin()
+                receiver.scheduler_stage_metrics = None
                 receiver._pp_spec_relay = speculative
                 receiver.forward_stream_ctx = nullcontext()
                 receiver.forward_stream = Mock()
@@ -690,6 +691,18 @@ class TestForwardPassMetrics(unittest.TestCase):
                     metrics[0].scheduled_requests.sum_decode_kv_tokens, 128
                 )
 
+    def test_skipped_output_waits_for_its_local_forward_on_a_side_stream(self):
+        scheduler = SchedulerPPMixin()
+        scheduler.device_module = Mock()
+        launched = object()
+        metadata = PPBatchMetadata(False, forward_done=launched)
+        event = scheduler._pp_result_done_event(metadata, side_stream=True)
+        stream = scheduler.device_module.Stream.return_value
+        stream.wait_event.assert_called_once_with(launched)
+        scheduler.device_module.current_stream.return_value.wait_event.assert_not_called()
+        event.record.assert_called_once_with(stream)
+        event.synchronize.assert_not_called()
+
     def test_pp_skipped_output_comm_keeps_timing(self):
         timing = object()
         metadata = PPBatchMetadata(can_run_cuda_graph=True, fpm_timing=timing)
@@ -698,6 +711,9 @@ class TestForwardPassMetrics(unittest.TestCase):
             device_module=types.SimpleNamespace(
                 Event=Mock, current_stream=lambda: object()
             ),
+        )
+        scheduler._pp_result_done_event = types.MethodType(
+            SchedulerPPMixin._pp_result_done_event, scheduler
         )
         wire, result, _ = SchedulerPPMixin._pp_make_skip_output_result(
             scheduler, types.SimpleNamespace(reqs=[object()]), metadata

@@ -12,6 +12,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation.utils import pp_sync_polls
+from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.pp_sync_window import PPReceiveAhead, PPSyncSendWindow
 from sglang.srt.utils.common import point_to_point_pyobj
@@ -133,7 +134,8 @@ def _poll_relay_worker(rank, store_path):
         profiler.start()
     for i in range(160):
         polls = [i % 5] * 16 if rank == 0 else None
-        assert pp_sync_polls(polls, group, rank, 2, window) == [i % 5] * 16
+        tag = P2PTag.DISAGG_BOOTSTRAP_PP_SYNC
+        assert pp_sync_polls(polls, group, rank, 2, window, tag) == [i % 5] * 16
         if i == 80 and rank == 0:
             # The control: a plain gloo send under the profiler is recorded.
             dist.isend(torch.zeros(1), 1, tag=1).wait()

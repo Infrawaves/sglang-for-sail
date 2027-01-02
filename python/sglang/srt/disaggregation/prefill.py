@@ -25,12 +25,12 @@ import time
 from array import array
 from collections import deque
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 import numpy as np
 import torch
-import torch.distributed as dist
 
+from sglang.srt.disaggregation import utils as disagg_utils
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
@@ -46,6 +46,7 @@ from sglang.srt.disaggregation.common.staging_buffer import (
 )
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.utils import (
+    ABORT_REASON_PEER,
     FAKE_BOOTSTRAP_HOST,
     DisaggregationMode,
     InvalidDisaggregationMetadata,
@@ -53,6 +54,7 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     ReqToMetadataIdxAllocator,
     TransferBackend,
+    all_reduce_attn_tp_cp,
     build_kv_layer_ids,
     build_staging_slot_metadata,
     get_dsa_tail_state_indices,
@@ -60,15 +62,19 @@ from sglang.srt.disaggregation.utils import (
     get_kv_transfer_buf_infos,
     get_pd_kv_layout,
     get_qsa_pending_state_indices,
+    is_abort_failure_reason,
     is_aborted,
     is_mla_backend,
     is_unadmitted_reject,
     kv_layout_signature,
     poll_and_all_reduce_attn_cp_tp_group,
     poll_and_all_reduce_prefill_pp,
+    poll_and_all_reduce_transfer_release,
+    poll_and_all_reduce_transfer_release_pp,
     prepare_abort,
     setup_state_kv_args,
 )
+from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import (
@@ -102,7 +108,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
 )
-from sglang.srt.utils import is_npu, rank_consensus_checker
+from sglang.srt.utils import is_npu
 from sglang.srt.utils.common import async_d2h
 
 if TYPE_CHECKING:
@@ -175,26 +181,16 @@ def maybe_release_metadata_buffer(
         req.metadata_buffer_index = -1
 
 
-def all_reduce_prefill_release_safe(
-    senders, attn_cp_cpu_group, attn_tp_cpu_group, abort_succeeded
-):
-    """Require every source rank to stop reading before reclaiming a request.
-
-    Failed is the lowest KVPoll value, so the regular status MIN can report a
-    peer's failure while this rank still has a running transfer. This separate
-    reduction must not use the poller's fault-injection path.
-    """
-    safe = torch.tensor(
-        [
-            int(aborted and getattr(sender, "is_source_release_safe", lambda: True)())
-            for sender, aborted in zip(senders, abort_succeeded)
-        ],
-        dtype=torch.uint8,
-        device="cpu",
-    )
-    dist.all_reduce(safe, op=dist.ReduceOp.MIN, group=attn_tp_cpu_group)
-    dist.all_reduce(safe, op=dist.ReduceOp.MIN, group=attn_cp_cpu_group)
-    return safe.tolist()
+def _abort_prefill_sender(req: Req) -> None:
+    # A failed cancellation isn't proof that a worker stopped reading. Retry
+    # from the transfer queue, even if the sender has cached a terminal poll.
+    try:
+        req.disagg_kv_sender.abort()
+    except Exception:
+        req._prefill_abort_retry = True
+        logger.exception("Failed to abort KV sender for %s", req.rid)
+    else:
+        req._prefill_abort_retry = False
 
 
 class PrefillBootstrapQueue:
@@ -542,6 +538,7 @@ class PrefillBootstrapQueue:
                 self.pp_rank,
                 self.pp_size,
                 self.pp_poll_send_window,
+                P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
             )
         else:
             polls = poll_and_all_reduce_attn_cp_tp_group(
@@ -601,6 +598,9 @@ class SchedulerDisaggregationPrefillMixin:
     """
     Mixin for Scheduler to handle disaggregation prefill
     """
+
+    _pp_source_drains: Optional[dict[Req, tuple[str, int, bool]]] = None
+    _pp_source_vote_seq: int = 0
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1177,115 +1177,171 @@ class SchedulerDisaggregationPrefillMixin:
         )
         self.maybe_send_health_check_signal()
 
-    def poll_prefill_transfer_releasable(self: Scheduler, reqs: List[Req]):
-        """Poll terminal transfers only after source reads and GPU work drain.
+    def _poll_prefill_release_pp(self: Scheduler, reqs: List[Req]):
+        """Sync one decision per iteration, including previously proposed releases.
 
-        PP release-ID consensus uses this same gate, so an early Failed on one
-        rank cannot remove a request that a later PP stage must still retain.
+        A terminal poll from PP0 closes producers on every stage. Each stage
+        then reports its drain asynchronously through the same store as status.
+        PP0 reduces those reports over TP/CP *before* broadcasting a release.
+        Never run a blocking collective between pipeline stages here.
         """
-        if not reqs:
-            return []
+        parallel = get_parallel()
+        pending = self._pp_source_drains
+        if pending is None:
+            self._pp_source_drains = pending = {}
+        if not pending and not any(
+            hasattr(req.disagg_kv_sender, "is_source_release_safe") for req in reqs
+        ):
+            senders = [req.disagg_kv_sender for req in reqs]
+            polls, aborted = poll_and_all_reduce_transfer_release_pp(
+                senders,
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
+                self.pp_group,
+                parallel.pp_rank,
+                parallel.pp_size,
+                self.pp_transfer_poll_send_window,
+                P2PTag.DISAGG_TRANSFER_PP_SYNC,
+            )
+            if parallel.pp_rank > 0:
+                for sender, poll in zip(senders, polls, strict=True):
+                    if poll in (KVPoll.Success, KVPoll.Failed):
+                        sender.poll()
+            return polls, aborted
+        fresh = [i for i, req in enumerate(reqs) if req not in pending]
+        held = [i for i, req in enumerate(reqs) if req in pending]
+        decision = None
+        if parallel.pp_rank == 0:
+            senders = [reqs[i].disagg_kv_sender for i in fresh]
+            polls, aborted = [], frozenset()
+            if senders:
+                # Same status and requested-abort rules as the normal PP poll.
+                polls, aborted = disagg_utils._agree_transfer_release(
+                    disagg_utils._poll_with_failure_injection_pp(senders, release=True),
+                    senders,
+                    self.attn_cp_cpu_group,
+                    self.attn_tp_cpu_group,
+                )
+            ready = []
+            if held:
+                votes = []
+                for i in held:
+                    req = reqs[i]
+                    key, _, _ = pending[req]
+                    store = req.disagg_kv_sender.kv_mgr.request_status
+                    votes.append(int(all(store.collect(key))))
+                ready = all_reduce_attn_tp_cp(
+                    votes, self.attn_cp_cpu_group, self.attn_tp_cpu_group
+                )
+            decision = polls, aborted, ready
+        polls, aborted, ready = disagg_utils.pp_sync_polls(
+            decision,
+            self.pp_group,
+            parallel.pp_rank,
+            parallel.pp_size,
+            self.pp_transfer_poll_send_window,
+            P2PTag.DISAGG_TRANSFER_PP_SYNC,
+        )
+        result = [KVPoll.Transferring] * len(reqs)
+        requested = set()
+        for i, safe in zip(held, ready, strict=True):
+            if safe:
+                req = reqs[i]
+                key, result[i], was_abort = pending.pop(req)
+                req.disagg_kv_sender.kv_mgr.request_status.pop(key, None)
+                if was_abort:
+                    requested.add(i)
+        for j, (i, poll) in enumerate(zip(fresh, polls, strict=True)):
+            req = reqs[i]
+            sender = req.disagg_kv_sender
+            if poll in (KVPoll.Success, KVPoll.Failed):
+                if parallel.pp_rank > 0:
+                    sender.poll()  # Local trace and latency bookkeeping.
+                if hasattr(sender, "is_source_release_safe"):
+                    # A room may be reused before the previous DELETE replicates.
+                    self._pp_source_vote_seq += 1
+                    key = f"source-drained:{req.bootstrap_room}:{self._pp_source_vote_seq}"
+                    pending[req] = key, poll, j in aborted
+                    if (
+                        poll == KVPoll.Failed
+                        and not is_aborted(req)
+                        and not hasattr(req, "_prefill_abort_retry")
+                    ):
+                        _abort_prefill_sender(req)
+                    continue
+            result[i] = poll
+            if j in aborted:
+                requested.add(i)
+        for req, (key, _, _) in pending.items():
+            sender = req.disagg_kv_sender
+            store = sender.kv_mgr.request_status
+            if key not in store and self._source_drained(req):
+                store[key] = 1
+        return result, requested
 
-        # An aborted prefill result can arrive here even when notifying the
-        # transport failed. Retry cancellation, retaining all source buffers if
-        # it still fails. Marking a Req finished is not a transfer drain fence.
-        abort_succeeded = [True] * len(reqs)
-        for i, req in enumerate(reqs):
-            if is_aborted(req):
-                try:
-                    req.disagg_kv_sender.abort()
-                except Exception:
-                    abort_succeeded[i] = False
-                    logger.exception("Failed to abort KV sender for %s", req.rid)
+    def _source_drained(self: Scheduler, req: Req) -> bool:
+        return (
+            not getattr(req, "_prefill_abort_retry", False)
+            and not self.has_pending_prefill_result(req)
+            and req.disagg_kv_sender.is_source_release_safe()
+        )
 
-        polls = poll_and_all_reduce_attn_cp_tp_group(
+    def _poll_prefill_release(self: Scheduler, reqs: List[Req]):
+        for req in reqs:
+            if getattr(req, "_prefill_abort_retry", False) or (
+                hasattr(req.disagg_kv_sender, "is_source_release_safe")
+                and is_aborted(req)
+                and not getattr(req, "_prefill_cancel_confirmed", False)
+            ):
+                _abort_prefill_sender(req)
+                req._prefill_cancel_confirmed = not req._prefill_abort_retry
+        if get_parallel().pp_size > 1:
+            return self._poll_prefill_release_pp(reqs)
+
+        polls, requested = poll_and_all_reduce_transfer_release(
             [req.disagg_kv_sender for req in reqs],
             self.attn_cp_cpu_group,
             self.attn_tp_cpu_group,
         )
-
-        terminal_indices = [
-            i for i, poll in enumerate(polls) if poll in (KVPoll.Success, KVPoll.Failed)
-        ]
-        for i in terminal_indices:
-            if polls[i] == KVPoll.Failed and not is_aborted(reqs[i]):
-                # Failure can have originated on another TP/CP rank. Stop this
-                # rank's producer as well before asking whether its reads drained.
-                try:
-                    reqs[i].disagg_kv_sender.abort()
-                except Exception:
-                    abort_succeeded[i] = False
-                    logger.exception("Failed to abort KV sender after peer failure")
-        if terminal_indices:
-            safe = all_reduce_prefill_release_safe(
-                [reqs[i].disagg_kv_sender for i in terminal_indices],
+        terminal = []
+        for i, (req, poll) in enumerate(zip(reqs, polls, strict=True)):
+            if poll not in (KVPoll.Success, KVPoll.Failed) or not hasattr(
+                req.disagg_kv_sender, "is_source_release_safe"
+            ):
+                continue
+            if (
+                poll == KVPoll.Failed
+                and not is_aborted(req)
+                and not hasattr(req, "_prefill_abort_retry")
+            ):
+                # A peer's failure wins the status MIN even if this rank is
+                # still producing. Close admission before the separate drain vote.
+                _abort_prefill_sender(req)
+            terminal.append(i)
+        if terminal:
+            safe = all_reduce_attn_tp_cp(
+                [int(bool(self._source_drained(reqs[i]))) for i in terminal],
                 self.attn_cp_cpu_group,
                 self.attn_tp_cpu_group,
-                [
-                    abort_succeeded[i] and not self.has_pending_prefill_result(reqs[i])
-                    for i in terminal_indices
-                ],
             )
-            for i, can_release in zip(terminal_indices, safe):
-                if not can_release:
+            for i, drained in zip(terminal, safe, strict=True):
+                if not drained:
                     polls[i] = KVPoll.Transferring
-
-        return polls
+        return polls, requested
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
-    def process_disagg_prefill_inflight_queue(
-        self: Scheduler, rids_to_check: Optional[Dict[str, bool]] = None
-    ) -> List[Req]:
-        """
-        Poll the requests in the middle of transfer. If done, return the request.
-        rids_to_check: For PP, the PP consensus of concluded transfers as {rid: failed}.
-        Only these rids are concluded, and a rid failed on any stage is concluded as
-        failed on every stage, whatever this stage's own sender reports.
-        """
+    def process_disagg_prefill_inflight_queue(self: Scheduler) -> List[Req]:
+        """Poll the requests in the middle of transfer. If done, return the request."""
         if len(self.disagg_prefill_inflight_queue) == 0:
             return []
 
         done_reqs = []
-
-        polls = self.poll_prefill_transfer_releasable(
+        polls, requested_aborts = self._poll_prefill_release(
             self.disagg_prefill_inflight_queue
         )
 
         undone_reqs: List[Req] = []
-        # Check .poll() for the reqs in disagg_prefill_inflight_queue. If Success, respond to the client and remove it from the queue
-        for req, poll in zip(self.disagg_prefill_inflight_queue, polls):
-            if rids_to_check is not None:
-                if req.rid not in rids_to_check:
-                    undone_reqs.append(req)
-                    continue
-
-                # In PP mode, the previous rank may have reached a terminal
-                # state (Success/Failed) while this rank's local poll is still
-                # in a transient state due to clock skew or propagation delay.
-                # Treat non-terminal states as undone instead of crashing.
-                if poll not in (
-                    KVPoll.Success,
-                    KVPoll.Failed,
-                ):
-                    logger.warning_once(
-                        f"PP rank {get_parallel().pp_rank}: unexpected poll state {poll} for rid {req.rid} "
-                        f"from consensus; treating as undone",
-                    )
-                    undone_reqs.append(req)
-                    continue
-                # Conclude with the stage-consensus outcome: another stage may have
-                # failed this transfer (e.g. aborted after this stage finished).
-                if rids_to_check[req.rid]:
-                    poll = KVPoll.Failed
-                    # Only the cancelled stage may have FINISH_ABORT locally.
-                    # Do not publish a partial prefix on the other stages.
-                    req.skip_radix_cache_insert = True
-                rank_consensus_checker.assert_same(
-                    "pp disagg prefill transfer concluded rid=%s failed=%s",
-                    req.rid,
-                    poll == KVPoll.Failed,
-                )
-
+        for i, (req, poll) in enumerate(zip(self.disagg_prefill_inflight_queue, polls)):
             if poll == KVPoll.Transferring:
                 undone_reqs.append(req)
                 continue
@@ -1337,7 +1393,7 @@ class SchedulerDisaggregationPrefillMixin:
                 done_reqs.append(req)
                 req.time_stats.set_prefill_kv_transfer_finish_time()
             elif poll == KVPoll.Failed:
-                self.handle_inflight_transfer_failure(req)
+                self.handle_inflight_transfer_failure(req, i in requested_aborts)
                 done_reqs.append(req)
             else:
                 raise RuntimeError(
@@ -1383,13 +1439,15 @@ class SchedulerDisaggregationPrefillMixin:
         return done_reqs
 
     def handle_inflight_transfer_failure(
-        self: Scheduler, req: Req
+        self: Scheduler, req: Req, requested_abort: bool = False
     ) -> Optional[Exception]:
         """Conclude an inflight request whose KV transfer failed."""
         error_message = (
             f"Prefill transfer failed for request rank={get_parallel().tp_rank} "
             f"{req.rid=} {req.bootstrap_room=}"
         )
+        already_aborted = isinstance(req.finished_reason, FINISH_ABORT)
+        aborted = already_aborted or requested_abort
         exc: Optional[Exception] = None
         try:
             req.disagg_kv_sender.failure_exception()
@@ -1400,27 +1458,34 @@ class SchedulerDisaggregationPrefillMixin:
         # failure lookup itself must never clear state while readers are active.
         req.disagg_kv_sender.clear()
         # Mute error message for propagated exceptions to avoid duplicate logging
-        if getattr(exc, "is_from_another_rank", False):
+        if getattr(exc, "is_from_another_rank", False) or aborted:
             logger.debug(error_message)
         else:
             logger.warning(error_message)
         req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
         if req.finished_reason is None:
             req.finished_reason = FINISH_LENGTH(length=0)
+        if get_parallel().pp_size > 1:
+            req.skip_radix_cache_insert = True
         if req.kv.holds_kv or req.kv.holds_mamba:
             # Source reads have drained. Cancelled requests drop their KV;
             # transport failures keep the computed prefix like upstream.
             release_kv_cache(
                 req,
                 self.tree_cache,
-                checkpoint=not isinstance(req.finished_reason, FINISH_ABORT),
+                checkpoint=not aborted,
             )
         self._release_aborted_request(req)
-        if not isinstance(req.finished_reason, FINISH_ABORT):
+        if not aborted:
             prepare_abort(
                 req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
             )
-        if self.metrics_reporter.enable_metrics:
+        elif not already_aborted:
+            reason = getattr(exc, "failure_reason", None)
+            prepare_abort(
+                req, reason if is_abort_failure_reason(reason) else ABORT_REASON_PEER
+            )
+        if self.metrics_reporter.enable_metrics and not aborted:
             self.metrics_collector.increment_transfer_failed_reqs()
         return exc
 
@@ -1434,7 +1499,9 @@ class SchedulerDisaggregationPrefillMixin:
         self.disagg_prefill_pending_chunk_rids.discard(req.rid)
 
     def has_pending_prefill_result(self: Scheduler, req: Req) -> bool:
-        """Whether an overlap-scheduled GPU result for `req` is still queued."""
+        """PP retires a launch after the result callback, independent of overlap scheduling."""
+        if get_parallel().pp_size > 1:
+            return req.inflight_steps > 0
         return self.enable_overlap and any(
             any(r is req for r in batch.reqs) for batch, _ in self.result_queue
         )
@@ -1462,14 +1529,8 @@ class SchedulerDisaggregationPrefillMixin:
             self.disagg_prefill_inflight_queue.append(req)
         self.clear_pending_chunk_send(req)
 
-        sender = req.disagg_kv_sender
-        if sender is not None:
-            try:
-                sender.abort()
-            except Exception:
-                # A transport error is not evidence that outstanding reads
-                # stopped. Keep the request queued and retry cancellation.
-                logger.exception("Failed to notify KV sender of abort for %s", req.rid)
+        if req.disagg_kv_sender is not None:
+            _abort_prefill_sender(req)
 
         if req.to_finish is not None and not req.finished():
             req.update_finish_state()

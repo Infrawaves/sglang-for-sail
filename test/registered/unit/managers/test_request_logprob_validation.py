@@ -690,10 +690,16 @@ class TestRequestValidation(CustomTestCase):
 
         with (
             patch(
-                "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
-                side_effect=lambda senders, *groups: [s.poll() for s in senders],
+                "sglang.srt.disaggregation.prefill.poll_and_all_reduce_transfer_release",
+                side_effect=lambda senders, *_: (
+                    [s.poll() for s in senders],
+                    frozenset(),
+                ),
             ),
-            patch("sglang.srt.disaggregation.prefill.dist.all_reduce"),
+            patch(
+                "sglang.srt.disaggregation.prefill.all_reduce_attn_tp_cp",
+                side_effect=lambda values, *_: values,
+            ),
             patch("sglang.srt.disaggregation.prefill.release_kv_cache") as release,
         ):
             done = scheduler.process_disagg_prefill_inflight_queue()

@@ -11,10 +11,10 @@ from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregatio
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver, PrefillServerInfo
+from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.fake.conn import FakeKVSender
-from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
     MooncakeKVReceiver,
@@ -120,6 +120,7 @@ class TestAllocationIntegration(CustomTestCase):
             mgr._transfer_lifetime = TransferLifetimeTracker()
         mgr._prefill_unique_rank = Mock(return_value=0)
         mgr.connection_pool = {}
+        mgr.connection_lock = threading.Lock()
         mgr.prefill_info_table = {}
         mgr.enable_deferred_decode_kv_release = False
         mgr.waiting_timeout = 5
@@ -510,8 +511,11 @@ class TestAllocationIntegration(CustomTestCase):
         enter_scope(
             self,
             patch(
-                "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
-                side_effect=lambda senders, *groups: [s.poll() for s in senders],
+                "sglang.srt.disaggregation.prefill.poll_and_all_reduce_transfer_release",
+                side_effect=lambda senders, *_: (
+                    [s.poll() for s in senders],
+                    frozenset(),
+                ),
             ),
         )
         enter_scope(
@@ -669,6 +673,7 @@ class TestAllocationIntegration(CustomTestCase):
             state_indices=None,
             prefill_aux_index=0,
         )
+        self.assertTrue(mgr._transfer_lifetime.try_acquire(chunk.room))
         mgr.transfer_worker(Mock(get=Mock(side_effect=[chunk, None])), None)
         self.assertEqual(cleanup_observed, [1])
         self.assertNotIn(1, mgr._staging_outstanding)
