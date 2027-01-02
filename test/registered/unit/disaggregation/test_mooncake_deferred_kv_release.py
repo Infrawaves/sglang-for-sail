@@ -38,8 +38,11 @@ def _manager(
     manager = MooncakeKVManager.__new__(MooncakeKVManager)
     manager.enable_deferred_decode_kv_release = enabled
     manager._abort_drain_lock = threading.RLock()
+    manager.failure_lock = threading.Lock()
+    manager.failure_records = {}
     # A prefill manager always has its lease tracker; no lease is held here.
     manager._transfer_lifetime = TransferLifetimeTracker()
+    manager._transfer_lifetime.open(ROOM)
     manager.request_status = {} if status is None else {ROOM: status}
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()
@@ -153,6 +156,7 @@ class TestMooncakeAbortNotification(
 
     def _run_worker(self, manager, chunk: TransferKVChunk) -> None:
         queue = MagicMock()
+        self.assertTrue(manager._transfer_lifetime.try_acquire(chunk.room))
         queue.get.side_effect = [chunk, None]
         manager.transfer_worker(queue, MagicMock())
         self.assertEqual(manager.request_status[ROOM], KVPoll.Failed)
@@ -196,7 +200,10 @@ class TestMooncakeAbortNotification(
                 self.assertEqual(manager._sent, [])
                 self.assertNotIn(ROOM, manager._deferred_ack_targets)
 
-                # A new lifecycle of the same bootstrap_room acks again.
+                self.assertFalse(manager._transfer_lifetime.is_drained(ROOM))
+                # Simulate independent evidence of completion before room reuse.
+                manager._transfer_lifetime.release(ROOM)
+                manager._transfer_lifetime.clear(ROOM)
                 manager.request_status.pop(ROOM, None)
                 CommonKVManager.update_status(manager, ROOM, KVPoll.Bootstrapping)
                 self._dispatch_abort(manager)

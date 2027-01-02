@@ -50,10 +50,13 @@ from sglang.srt.disaggregation.common.bootstrap import (
 from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
+    ABORT_REASON_DECODE,
+    ABORT_REASON_REQUEST,
     DisaggregationMode,
     filter_kv_indices_for_cp_rank,
     filter_kv_indices_for_shard_rank,
     get_dsv41_spec_layout,
+    is_abort_failure_reason,
 )
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.page_interleave import get_kv_shard_group
@@ -144,6 +147,15 @@ def _get_bootstrap_session(bootstrap_addr: str) -> requests.Session:
         )
         sessions[bootstrap_addr] = session
     return session
+
+
+def _pp_abort_key(bootstrap_room: int) -> str:
+    # PPConsensusStore keys are int | str; a str key cannot collide with a room.
+    return f"abort:{bootstrap_room}"
+
+
+def _pp_held_key(bootstrap_room: int) -> str:
+    return f"held:{bootstrap_room}"
 
 
 class KVTransferError(Exception):
@@ -466,7 +478,10 @@ class CommonKVManager(BaseKVManager):
         self._socket_lock = threading.Lock()
         self.failure_records: Dict[int, str] = {}
         self.failure_lock = threading.Lock()
-        self._staging_outstanding: Dict[int, int] = defaultdict(int)
+        # Change only through _add_staging_outstanding / _pop_staging_outstanding:
+        # under PP they also sync the room's held flag, under _staging_lock.
+        self._staging_outstanding: Dict[int, int] = {}
+        self._staging_lock = threading.Lock()
         self._deferred_ack_targets: Dict[int, Dict[Tuple[str, int], AckTarget]] = {}
         # A poisoned room has a permanently outstanding transfer whose backend
         # can no longer prove quiescent. A new room lifecycle clears this state.
@@ -677,6 +692,81 @@ class CommonKVManager(BaseKVManager):
             return KVPoll.Bootstrapping
         return min(statuses)
 
+    def check_status_pp_release(self, bootstrap_room: int) -> KVPoll:
+        """PP0 only. Like check_status_pp_consensus, but a room concludes only
+        once every stage has concluded and no stage holds Success for staging,
+        so no stage frees pages its own transfer still uses."""
+        statuses = self.request_status.collect(bootstrap_room)
+        if any(status is None for status in statuses):
+            return KVPoll.Bootstrapping
+        pending = [s for s in statuses if s not in (KVPoll.Success, KVPoll.Failed)]
+        if pending:
+            return min(pending)
+        if min(statuses) == KVPoll.Success and any(
+            self.request_status.collect(_pp_held_key(bootstrap_room))
+        ):
+            return KVPoll.Transferring
+        return min(statuses)
+
+    def staging_holds_success(self, bootstrap_room: int) -> bool:
+        # With deferred allocation, also wait for worker cleanup (the zero
+        # entry is only removed after cleanup) before the room can be reused.
+        return self._staging_outstanding.get(bootstrap_room, 0) > 0 or (
+            self.defer_decode_allocation and bootstrap_room in self._staging_outstanding
+        )
+
+    def _failed_by_requested_abort_pp(self, bootstrap_room: int) -> bool:
+        """PP0 only: whether every PP stage that failed the room recorded an abort."""
+        # The flag precedes the Failed status on the same ordered channel,
+        # so a Failed stage without a flag failed for another reason.
+        statuses = self.request_status.collect(bootstrap_room)
+        aborts = self.request_status.collect(_pp_abort_key(bootstrap_room))
+        return all(
+            status != KVPoll.Failed or aborted == 1
+            for status, aborted in zip(statuses, aborts)
+        )
+
+    def _mark_aborted_by_decode(self, bootstrap_room: int) -> None:
+        """Fail the room as a requested abort rather than a transfer error."""
+        self.record_failure(bootstrap_room, ABORT_REASON_DECODE)
+        self.update_status(bootstrap_room, KVPoll.Failed)
+
+    def _add_staging_outstanding(
+        self, room: int, delta: int, *, if_counted: bool = False
+    ) -> int:
+        """Add delta to the room's count of staging chunks dequeued and not yet
+        finished, and return the new count. A room not counted yet starts at 0,
+        or, with if_counted, stays uncounted (returns 0)."""
+        pp = isinstance(self.request_status, PPConsensusStore)
+        with self._staging_lock if pp else nullcontext():
+            count = self._staging_outstanding.get(room)
+            if count is None and if_counted:
+                return 0
+            count = (count or 0) + delta
+            self._staging_outstanding[room] = count
+            if pp:
+                self._sync_staging_held(room)
+        return count
+
+    def _pop_staging_outstanding(self, room: int) -> None:
+        pp = isinstance(self.request_status, PPConsensusStore)
+        with self._staging_lock if pp else nullcontext():
+            self._staging_outstanding.pop(room, None)
+            if pp:
+                self._sync_staging_held(room)
+
+    def _sync_staging_held(self, room: int) -> None:
+        """PP only: PP0 decides the release for every stage, so each stage
+        replicates whether it holds the room's Success for staging."""
+        store = self.request_status
+        # Staging chunks are counted only after the room's status exists, and a
+        # cleared room drops its held key with its status.
+        if room not in store:
+            return
+        held = int(self.staging_holds_success(room))
+        if store.get(_pp_held_key(room)) != held:
+            store[_pp_held_key(room)] = held
+
     def check_peer_aux_buffer_count(self, peer: str, num_remote: int) -> None:
         """Aux (metadata) buffers pair up positionally, so a peer that
         registered a different number of them gets only the leading ones, and
@@ -728,7 +818,10 @@ class CommonKVManager(BaseKVManager):
                 # previous request that used this bootstrap_room.
                 self._deferred_ack_targets.pop(bootstrap_room, None)
                 self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
-                self._staging_outstanding.pop(bootstrap_room, None)
+                self._pop_staging_outstanding(bootstrap_room)
+                if isinstance(self.request_status, PPConsensusStore):
+                    self.request_status.pop(_pp_abort_key(bootstrap_room), None)
+                    self.request_status.pop(_pp_held_key(bootstrap_room), None)
                 self.request_status[bootstrap_room] = status
             return
         if status == KVPoll.Failed:
@@ -782,7 +875,22 @@ class CommonKVManager(BaseKVManager):
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
-            self.failure_records[bootstrap_room] = failure_reason
+            # An abort that lands after a real error (decode reacts to prefill's
+            # own failure with an ABORT) must not replace the root cause.
+            if is_abort_failure_reason(failure_reason):
+                failure_reason = self.failure_records.setdefault(
+                    bootstrap_room, failure_reason
+                )
+            else:
+                self.failure_records[bootstrap_room] = failure_reason
+        # Only live rooms, so a concluded room cannot leak a key; the status
+        # lock keeps clear() from popping the room between check and set.
+        if isinstance(self.request_status, PPConsensusStore):
+            with self._status_lock:
+                if bootstrap_room in self.request_status:
+                    self.request_status[_pp_abort_key(bootstrap_room)] = int(
+                        is_abort_failure_reason(failure_reason)
+                    )
 
     def _room_notify_targets(self, bootstrap_room: int) -> List[Tuple[str, int]]:
         infos = self.transfer_infos.get(bootstrap_room)
@@ -2691,6 +2799,9 @@ class CommonKVSender(BaseKVSender):
     def poll_pp_consensus(self) -> KVPoll:
         return self._poll_with_status(self.kv_mgr.check_status_pp_consensus)
 
+    def poll_pp_release(self) -> KVPoll:
+        return self._poll_with_status(self.kv_mgr.check_status_pp_release)
+
     def _poll_with_status(self, check_status) -> KVPoll:
         if self.conclude_state is not None:
             return self.conclude_state
@@ -2699,15 +2810,9 @@ class CommonKVSender(BaseKVSender):
             status = check_status(self.bootstrap_room)
         else:
             status = KVPoll.Failed
-        # Hold Success until all staging chunks transferred. With deferred
-        # allocation also wait for worker cleanup (the zero entry is only
-        # removed after cleanup), before permitting the room to be reused.
-        if status == KVPoll.Success and (
-            self.kv_mgr._staging_outstanding.get(self.bootstrap_room, 0) > 0
-            or (
-                self.kv_mgr.defer_decode_allocation
-                and self.bootstrap_room in self.kv_mgr._staging_outstanding
-            )
+        # Hold Success until all staging chunks transferred.
+        if status == KVPoll.Success and self.kv_mgr.staging_holds_success(
+            self.bootstrap_room
         ):
             return KVPoll.Transferring
         if status == KVPoll.Bootstrapping:
@@ -2767,7 +2872,13 @@ class CommonKVSender(BaseKVSender):
             status = self.kv_mgr.request_status.get(self.bootstrap_room)
             if status in (KVPoll.Success, KVPoll.Failed):
                 self.conclude_state = status
-        self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+        if isinstance(self.kv_mgr.request_status, PPConsensusStore):
+            with self.kv_mgr._staging_lock:
+                self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+                self.kv_mgr.request_status.pop(_pp_abort_key(self.bootstrap_room), None)
+                self.kv_mgr.request_status.pop(_pp_held_key(self.bootstrap_room), None)
+        else:
+            self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
         self.kv_mgr.transfer_infos.pop(self.bootstrap_room, None)
         # A sender can be cleared while a counted transfer is still writing:
@@ -2800,12 +2911,19 @@ class CommonKVSender(BaseKVSender):
             is_from_another_rank=failure_reason is None,
         )
 
+    def failed_by_requested_abort(self) -> bool:
+        if isinstance(self.kv_mgr.request_status, PPConsensusStore):
+            return self.kv_mgr._failed_by_requested_abort_pp(self.bootstrap_room)
+        with self.kv_mgr.failure_lock:
+            reason = self.kv_mgr.failure_records.get(self.bootstrap_room)
+        return is_abort_failure_reason(reason)
+
     def abort(self):
         if self.kv_mgr.deferred_bootstrap is not None and not self._owns_bootstrap_room:
             return
         self.kv_mgr.conclude_failure(
             bootstrap_room=self.bootstrap_room,
-            failure_reason="Aborted by AbortReq.",
+            failure_reason=ABORT_REASON_REQUEST,
         )
         self.conclude_state = KVPoll.Failed
         self.trace_ctx.abort(abort_info={"reason": "Aborted"})

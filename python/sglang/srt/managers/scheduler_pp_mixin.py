@@ -13,6 +13,7 @@ from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.utils import poll_and_all_reduce_attn_cp_tp_group
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import P2PWork
+from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -101,6 +102,7 @@ class PPBatchMetadata:
     verify_out_cache_loc: Optional[torch.Tensor] = None
     # Rank-local; never sent over the wire.
     fpm_timing: Optional[FpmTiming] = None
+    forward_done: Optional[torch.cuda.Event] = None
 
 
 class SchedulerPPMixin:
@@ -108,6 +110,7 @@ class SchedulerPPMixin:
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
+    _pp_skip_output_stream = None
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -244,33 +247,20 @@ class SchedulerPPMixin:
         Stage P
         recv ith req from previous stage
         pop bootstrapped reqs (PPConsensusStore + pp_sync polls)
-        recv ith transferred req from previous stage
         recv ith proxy from previous stage
         run ith batch
-        recv prev (i+1) % mb_size th release req from previous stage
-        local consensus on release req
         recv prev (i+1) % mb_size th outputs
         process batch result of prev (i+1)% mb_size th batch (can be run in parallel with the curr batch GPU computation)
+        release transferred reqs (PPConsensusStore + pp_sync polls)
         send ith req to next stage
-        send ith transferred req to next stage
         send ith proxy to next stage
         send current stage's outputs to next stage (can be stashed and delayed to send later)
 
         the above order can be optimized and reordered to minimize communication-related CPU stall and overhead bubbles.
         ====================================================================
 
-        Release Requests still use the two-pass PP consensus. Bootstrap uses
-        PPConsensusStore instead of the legacy two-round RID sync.
-
         """
         self.init_pp_loop_state()
-
-        # PD additional state initialization
-        tmbs = [None] * self.pp_loop_size
-        transferred_rids: Dict[str, bool] = {}
-        release_rids: Optional[Dict[str, bool]] = None
-        send_transfer_work = []
-        send_release_work = []
 
         while True:
             server_is_idle = True
@@ -283,7 +273,6 @@ class SchedulerPPMixin:
                 next_mb_id = (mb_id + 1) % self.pp_loop_size
 
                 next_pp_outputs = None
-                next_release_rids = None
                 d2h_event = None
                 next_batch_result = None
 
@@ -294,13 +283,10 @@ class SchedulerPPMixin:
 
                 self.process_bootstrapped_queue()
 
-                transferred_rids = self._pp_pd_get_prefill_transferred_ids()
-                self._pp_commit_comm_work(send_transfer_work)
-                tmbs[mb_id] = transferred_rids
-
                 # The pipeline loop builds its own batch instead of calling
                 # get_next_batch_to_run, so label the same work here.
                 with self.scheduler_stage_metrics.record(SCHEDULER_STAGE_BUILD_BATCH):
+                    self.process_pending_chunked_abort()
                     self.process_prefill_chunk(
                         last_batch=self.last_batch, running_batch=self.running_batch
                     )
@@ -329,6 +315,7 @@ class SchedulerPPMixin:
                 if cur_batch:
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(cur_batch)
+                    cur_batch.add_inflight_step()
                     result, self.launch_event = self._pp_launch_batch(
                         mb_id,
                         cur_batch,
@@ -343,41 +330,20 @@ class SchedulerPPMixin:
                             next_mb_id,
                         )
                     )
-                send_release_work, release_rids = (
-                    self._pp_pd_send_consensus_release_ids(
-                        tmbs, next_first_rank_mb_id, release_rids, transferred_rids
-                    )
-                )
 
-                if tmbs[next_mb_id] is not None:
-                    next_release_rids = self._pp_recv_pyobj_from_prev_stage()
-                self._pp_commit_comm_work(send_release_work)
-                # post-process the coming microbatch
-                if self.mbs[next_mb_id] is not None:
-                    with self.scheduler_stage_metrics.record(
-                        SCHEDULER_STAGE_PP_OUTPUT_WAIT
-                    ):
-                        d2h_event.synchronize()
-                    self._pp_process_batch_result(
-                        self.mbs[next_mb_id],
-                        next_batch_result,
-                    )
-                    self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
+                self._pp_finish_prefill_output(next_mb_id, next_batch_result, d2h_event)
+                self.process_disagg_prefill_inflight_queue()
 
-                if tmbs[next_mb_id] is not None:
-                    self.process_disagg_prefill_inflight_queue(next_release_rids)
                 if not self.pp_group.is_last_rank:
                     self.send_req_work = self._pp_send_pyobj_to_next_stage(
                         recv_reqs, async_send=True
-                    )
-                    send_transfer_work = self._pp_send_pyobj_to_next_stage(
-                        transferred_rids, async_send=True
                     )
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
 
                 self.pp_outputs = next_pp_outputs
-                release_rids = next_release_rids
+                if cur_batch:
+                    self._apply_war_barrier()
 
                 self.running_batch.batch_is_full = False
 
@@ -386,6 +352,21 @@ class SchedulerPPMixin:
                 self._sched_idled = True
                 if len(self.disagg_prefill_inflight_queue) == 0:
                     self.on_idle()
+
+    def _pp_finish_prefill_output(
+        self: Scheduler,
+        mb_id: int,
+        result: Optional[GenerationBatchResult],
+        d2h_event: Optional[torch.Event],
+    ):
+        batch = self.mbs[mb_id]
+        if batch is None:
+            return
+        with self.scheduler_stage_metrics.record(SCHEDULER_STAGE_PP_OUTPUT_WAIT):
+            d2h_event.synchronize()
+        self._pp_process_batch_result(batch, result)
+        batch.drop_inflight_step()
+        self.last_mbs[mb_id] = batch
 
     @DynamicGradMode()
     def event_loop_pp_disagg_decode(self: Scheduler):
@@ -585,6 +566,7 @@ class SchedulerPPMixin:
         self.pp_loop_size: int = (
             get_parallel().pp_size + get_parallel().pp_async_batch_depth
         )
+        self.pp_transfer_poll_send_window = PPSyncSendWindow(self.pp_loop_size)
         self.mbs = [None] * self.pp_loop_size
         self.last_mbs = [None] * self.pp_loop_size
         self.running_mbs = [
@@ -637,32 +619,6 @@ class SchedulerPPMixin:
     def process_bootstrapped_queue(self: Scheduler):
         reqs = self.disagg_prefill_bootstrap_queue.pop_bootstrapped()
         self.waiting_queue.extend(reqs)
-
-    @scheduler_stage_method(SCHEDULER_STAGE_PD_CONSENSUS)
-    def _pp_pd_get_prefill_transferred_ids(self: Scheduler) -> Dict[str, bool]:
-        """Return {rid: failed} for transfers concluded on every stage so far."""
-        # Keep the PP receive before local TP/CP collectives, as in get_rids.
-        if not self.pp_group.is_first_rank:
-            prev_transferred = self._pp_recv_pyobj_from_prev_stage()
-
-        # Publish only after this stage's source reads and GPU work have drained.
-        polls = self.poll_prefill_transfer_releasable(
-            self.disagg_prefill_inflight_queue
-        )
-        curr_transferred = {
-            req.rid: poll == KVPoll.Failed
-            for req, poll in zip(self.disagg_prefill_inflight_queue, polls)
-            if poll in (KVPoll.Success, KVPoll.Failed)
-        }
-        if self.pp_group.is_first_rank:
-            return curr_transferred
-        # A late abort can fail a later stage after an earlier sender succeeded.
-        # All stages must release the same requests with the same outcome.
-        return {
-            rid: prev_transferred[rid] or rid_failed
-            for rid, rid_failed in curr_transferred.items()
-            if rid in prev_transferred
-        }
 
     def _pp_pd_send_consensus_bootstrapped_ids(
         self: Scheduler,
@@ -1005,9 +961,29 @@ class SchedulerPPMixin:
             skipped_output_comm=True,
             fpm_timing=mb_metadata.fpm_timing if mb_metadata else None,
         )
-        d2h_event = self.device_module.Event()
-        d2h_event.record(self.device_module.current_stream())
+        d2h_event = self._pp_result_done_event(mb_metadata, side_stream=True)
         return None, batch_result, d2h_event
+
+    def _pp_result_done_event(
+        self: Scheduler,
+        mb_metadata: Optional[PPBatchMetadata],
+        *,
+        side_stream: bool = False,
+    ) -> torch.Event:
+        """An event recorded after this rank's forward of the micro-batch, which
+        processing the result retires. ``side_stream`` keeps the current stream
+        from waiting on it."""
+        stream = self.device_module.current_stream()
+        forward_done = mb_metadata.forward_done if mb_metadata else None
+        if forward_done is not None:
+            if side_stream:
+                if self._pp_skip_output_stream is None:
+                    self._pp_skip_output_stream = self.device_module.Stream()
+                stream = self._pp_skip_output_stream
+            stream.wait_event(forward_done)
+        event = self.device_module.Event()
+        event.record(stream)
+        return event
 
     def _pp_prep_batch_result(
         self: Scheduler,
@@ -1572,7 +1548,7 @@ class SchedulerPPMixin:
                     # GPU .tolist() in PD result processing adds a stream sync
                     # even after the output receive has already completed.
                     batch_result.next_token_ids = async_d2h(batch_result.next_token_ids)
-                d2h_event = self.device_module.Event()
+                d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
                 if (
                     batch_result.logits_output is not None
                     and batch_result.logits_output.sampling_mask_output is not None
@@ -1582,8 +1558,6 @@ class SchedulerPPMixin:
                         return_logprob=target.return_logprob,
                         return_hidden_states=False,
                     )
-                else:
-                    d2h_event.record(self.device_module.current_stream())
 
         if send_first:
             send_output_work = _do_send()
@@ -1678,8 +1652,7 @@ class SchedulerPPMixin:
                     batch_result = self._pp_prep_batch_result(
                         target_recv, mb_metadata[next_mb_id], next_pp_outputs
                     )
-                    d2h_event = self.device_module.Event()
-                    d2h_event.record(self.device_module.current_stream())
+                    d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
 
         # ---- Execute communication ----
         if send_dict is not None and should_recv:
@@ -1734,14 +1707,15 @@ class SchedulerPPMixin:
                     trace_only=True,
                     attrs={"pp_mb_id": mb_id},
                 )
+                event = self.device_module.Event()
+                event.record(self.device_module.current_stream())
                 mb_metadata[mb_id] = PPBatchMetadata(
                     can_run_cuda_graph=result.can_run_cuda_graph,
                     fwd_batch=_pp_snapshot_forward_batch(cur_batch),
                     verify_out_cache_loc=result.spec_verify_out_cache_loc,
                     fpm_timing=result.fpm_timing,
+                    forward_done=event,
                 )
-                event = self.device_module.Event()
-                event.record(self.device_module.current_stream())
                 if self.pp_group.is_last_rank:
                     # (last rank) buffer the outputs for async batch depth
                     last_rank_comm_queue.append(

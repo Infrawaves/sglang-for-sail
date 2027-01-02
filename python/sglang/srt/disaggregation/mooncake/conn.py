@@ -2949,7 +2949,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # the predicate the abort ack relies on. The flag survives
                 # re-enqueue on defer.
                 if not kv_chunk.staging_counted:
-                    self._staging_outstanding[kv_chunk.room] += 1
+                    self._add_staging_outstanding(kv_chunk.room, 1)
                     kv_chunk.staging_counted = True
 
                 # Under overlap scheduling an early cached-prefix send can
@@ -2989,7 +2989,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
                             thread_finish_flag=True,
                         )
-                    self._staging_outstanding.pop(kv_chunk.room, None)
+                    self._pop_staging_outstanding(kv_chunk.room)
                     # Skipped => nothing written by this chunk; return its lease.
                     self._release_transfer_lease(kv_chunk)
                     if self.enable_deferred_decode_kv_release:
@@ -3304,7 +3304,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if staging_deferred:
                     continue
 
-                self._staging_outstanding[kv_chunk.room] -= 1
+                self._add_staging_outstanding(kv_chunk.room, -1, if_counted=True)
                 if transfer_failed:
                     # The room is poisoned, so no drain ACK can fire; also keep
                     # the source lease so prefill buffers stay quarantined.
@@ -3345,7 +3345,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     # Publish worker cleanup last: deferred allocation must not
                     # acknowledge Success while this worker can still erase
                     # bookkeeping for a subsequent transfer using the same room.
-                    self._staging_outstanding.pop(kv_chunk.room, None)
+                    self._pop_staging_outstanding(kv_chunk.room)
 
             except Exception as e:
                 # NOTE(shangming): Remove this when we make sure the transfer thread is bug-free
@@ -3380,7 +3380,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # drain gate in _maybe_ack_drained_abort can close.
         self._transfer_lifetime.close(room)
         if room_active:
-            self.update_status(room, KVPoll.Failed)
+            self._mark_aborted_by_decode(room)
 
         ack_target = notification.deferred_ack_target()
         if ack_target is None:
@@ -3399,7 +3399,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ) -> None:
         room = notification.room
         if room_active:
-            self.update_status(room, KVPoll.Failed)
+            self._mark_aborted_by_decode(room)
             logger.debug(
                 "Received abort notification for room %s, marked as Failed", room
             )

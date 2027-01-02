@@ -1621,7 +1621,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         "Skipping chunk for room %s because it has been cleared",
                         room,
                     )
-                    self._staging_outstanding.pop(room, None)
+                    self._pop_staging_outstanding(room)
                     if self.enable_deferred_decode_kv_release:
                         # clear() keeps the target while a chunk is counted.
                         self._maybe_ack_drained_abort(room)
@@ -1632,11 +1632,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # the predicate the abort ack relies on. The flag survives
                 # re-enqueue on defer.
                 if not kv_chunk.staging_counted:
-                    self._staging_outstanding[room] += 1
+                    self._add_staging_outstanding(room, 1)
                     kv_chunk.staging_counted = True
 
                 if self.check_status(room) == KVPoll.Failed:
-                    self._staging_outstanding.pop(room, None)
+                    self._pop_staging_outstanding(room)
                     if self.enable_deferred_decode_kv_release:
                         # Skipped => nothing written for this aborted room; ack.
                         self._maybe_ack_drained_abort(room)
@@ -1649,7 +1649,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         "has been cleared",
                         room,
                     )
-                    self._staging_outstanding.pop(room, None)
+                    self._pop_staging_outstanding(room)
                     if self.enable_deferred_decode_kv_release:
                         self._maybe_ack_drained_abort(room)
                     continue
@@ -1898,7 +1898,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # Clear with the decrement: the failure path below reads this
                 # flag, so a raise after this point must not uncount twice.
                 kv_chunk.staging_counted = False
-                self._staging_outstanding[room] -= 1
+                self._add_staging_outstanding(room, -1)
                 if self.enable_deferred_decode_kv_release:
                     # Handles all DONE => this room's writes landed; ack if it
                     # was aborted and nothing else is outstanding.
@@ -1917,7 +1917,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         and self.check_status(room) == KVPoll.Failed
                     )
                 ):
-                    self._staging_outstanding.pop(room, None)
+                    self._pop_staging_outstanding(room)
                     self.transfer_infos.pop(room, None)
                     self.req_to_decode_prefix_len.pop(room, None)
                     if self.enable_staging and self._staging_ctx is not None:
@@ -1957,7 +1957,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     # the room's abort ack could never fire.
                     if kv_chunk.staging_counted:
                         kv_chunk.staging_counted = False
-                        self._staging_outstanding[room] -= 1
+                        self._add_staging_outstanding(room, -1)
                     if self.enable_deferred_decode_kv_release:
                         self._maybe_ack_drained_abort(room)
                 else:
@@ -3327,11 +3327,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             and self.check_status(room_to_be_aborted) != KVPoll.Success
         )
         if room_active:
-            self.record_failure(
-                room_to_be_aborted,
-                "Aborted by decode-side abort notification.",
-            )
-            self.update_status(room_to_be_aborted, KVPoll.Failed)
+            self._mark_aborted_by_decode(room_to_be_aborted)
             logger.debug(
                 f"Received abort notification for room {room_to_be_aborted}, "
                 f"marked as Failed"
