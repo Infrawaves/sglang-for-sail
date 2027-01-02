@@ -277,13 +277,31 @@ class TestPpuBf16DenseConfigLookup(CustomTestCase):
         ppu_bf16_config.get_ppu_bf16_dense_dispatch_table.cache_clear()
 
     def test_m890p_floor_bucketing_and_min_m_cutoff(self):
-        # Any M below min_m (2048) stays on native torch.mm/F.linear.
-        for m in (1, 16, 1024, 2047):
+        # Below the smallest measured bucket, keep native torch.mm/F.linear.
+        for m in (1, 16, 63):
             with self.subTest(m=m):
                 self.assertFalse(
                     ppu_bf16_config.use_ppu_deepgemm_bf16(
                         m, 6288, 7168, device_name="ZW-M890P"
                     )
+                )
+
+        # The shared gate/up projection runs alongside MegaMoE on the side stream.
+        for m, use_dg in (
+            (1711, False),
+            (1712, True),
+            (1720, True),
+            (1728, False),
+            (2039, False),
+            (2040, True),
+            (2047, True),
+        ):
+            with self.subTest(shape="shared_gate_up", m=m):
+                self.assertEqual(
+                    ppu_bf16_config.use_ppu_deepgemm_bf16(
+                        m, 12288, 7168, device_name="ZW-M890P"
+                    ),
+                    use_dg,
                 )
 
         # kda_qkvgbfa (6288, 7168): DeepGEMM faster for all measured M >= 2048.
@@ -312,7 +330,7 @@ class TestPpuBf16DenseConfigLookup(CustomTestCase):
                     use_dg,
                 )
 
-        # kda_f_b stays on torch across all buckets.
+        # kda_f_b stays on torch for the original large-M buckets.
         for m in (2048, 4096, 8192, 16384):
             with self.subTest(shape="kda_f_b", m=m):
                 self.assertFalse(
