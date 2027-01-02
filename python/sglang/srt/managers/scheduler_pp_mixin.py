@@ -260,6 +260,20 @@ class SchedulerPPMixin:
         ====================================================================
 
         """
+        # With attention TP, send_tensor_dict can shard outputs and rebuild
+        # them by all-gather. Only reuse a packet sent intact to PP0.
+        reuse_pp_output = (
+            get_parallel().pp_size == 2
+            and get_parallel().pp_async_batch_depth == 0
+            and get_parallel().attn_tp_size == 1
+            and (
+                self.spec_algorithm.is_none() or self.spec_algorithm.is_dflash_family()
+            )
+            and not _is_npu
+        )
+        local_output = reuse_pp_output and get_parallel().pp_rank == 1
+        pending_output = (None, None, None)
+
         self.init_pp_loop_state()
 
         while True:
@@ -323,7 +337,21 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
-                if get_parallel().pp_async_batch_depth == 0:
+                if reuse_pp_output:
+                    output = (
+                        self._pp_commit_send_output_work_and_preprocess_output_tensors(
+                            next_first_rank_mb_id,
+                            mb_id if local_output else next_mb_id,
+                            local_output=local_output,
+                        )
+                    )
+                    if local_output:
+                        # Start PP1's D2H now and consume it one slot later,
+                        # at the same point as the old round trip.
+                        output, pending_output = pending_output, output
+                    # PP1 still sends the sample to PP0. Neither rank relays it.
+                    _, next_batch_result, d2h_event = output
+                elif get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
                             next_first_rank_mb_id,
@@ -712,6 +740,8 @@ class SchedulerPPMixin:
         self: Scheduler,
         next_first_rank_mb_id: int,
         next_mb_id: int,
+        *,
+        local_output: bool = False,
     ) -> Tuple[
         Optional[PPProxyTensors],
         Optional[GenerationBatchResult],
@@ -730,6 +760,7 @@ class SchedulerPPMixin:
             self.mb_metadata,
             self.last_rank_comm_queue,
             self.pp_outputs,
+            local_output=local_output,
         )
         return next_pp_outputs, next_batch_result, d2h_event
 
@@ -1464,6 +1495,8 @@ class SchedulerPPMixin:
         mb_metadata: List[PPBatchMetadata],
         last_rank_comm_queue: deque[Tuple[torch.Event, PPProxyTensors]],
         pp_outputs: PPProxyTensors | None,
+        *,
+        local_output: bool = False,
     ) -> Tuple[
         Optional[PPProxyTensors],
         Optional[GenerationBatchResult],
@@ -1519,22 +1552,28 @@ class SchedulerPPMixin:
                     self._pp_make_skip_output_result(target, mb_metadata[next_mb_id])
                 )
                 return
-            with torch.profiler.record_function("recv_res_dict_from_prev_stage"):
-                # An early recv spins on an SM and can stall or hang kernels that need every SM
-                # (e.g. flashinfer MLA); set SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD=1 then.
-                if (
-                    envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.get()
-                    and get_parallel().pp_async_batch_depth == 0
-                    and self.pp_group.is_first_rank
-                    and not self._pp_spec_relay
-                    and self.launch_event is not None
-                ):
-                    with self.pp_comm_stream_ctx:
-                        self.device_module.current_stream().wait_event(
-                            self.launch_event
-                        )
-                tensor_dict, output_recv_event = self._pp_recv_dict_from_prev_stage()
-                next_pp_outputs = PPProxyTensors(tensor_dict)
+            if local_output:
+                # PP1 posts its receive before its send pops this same packet.
+                output_recv_event, next_pp_outputs = last_rank_comm_queue[0]
+            else:
+                with torch.profiler.record_function("recv_res_dict_from_prev_stage"):
+                    # An early recv spins on an SM and can stall or hang kernels that need every SM
+                    # (e.g. flashinfer MLA); set SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD=1 then.
+                    if (
+                        envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.get()
+                        and get_parallel().pp_async_batch_depth == 0
+                        and self.pp_group.is_first_rank
+                        and not self._pp_spec_relay
+                        and self.launch_event is not None
+                    ):
+                        with self.pp_comm_stream_ctx:
+                            self.device_module.current_stream().wait_event(
+                                self.launch_event
+                            )
+                    tensor_dict, output_recv_event = (
+                        self._pp_recv_dict_from_prev_stage()
+                    )
+                    next_pp_outputs = PPProxyTensors(tensor_dict)
             with self.copy_stream_ctx:
                 self.copy_stream.wait_stream(self.schedule_stream)
                 if output_recv_event is not None:
@@ -1565,6 +1604,14 @@ class SchedulerPPMixin:
         else:
             _do_recv()
             send_output_work = _do_send()
+
+        # The next graph replay must not overwrite the source of PP1's D2H.
+        if (
+            local_output
+            and next_pp_outputs is not None
+            and mb_metadata[next_mb_id].can_run_cuda_graph
+        ):
+            self.forward_stream.wait_event(d2h_event)
 
         return next_pp_outputs, batch_result, d2h_event, send_output_work
 
