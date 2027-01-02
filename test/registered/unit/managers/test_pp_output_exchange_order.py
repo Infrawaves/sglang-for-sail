@@ -15,6 +15,9 @@ import unittest
 from collections import deque
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -26,8 +29,15 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs  # noqa: E402
-from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin  # noqa: E402
-from sglang.srt.model_executor.forward_batch_info import ForwardMode  # noqa: E402
+from sglang.srt.managers.scheduler_pp_mixin import (  # noqa: E402
+    PPBatchMetadata,
+    SchedulerPPMixin,
+)
+from sglang.srt.model_executor.forward_batch_info import (  # noqa: E402
+    ForwardMode,
+    PPProxyTensors,
+)
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -82,6 +92,59 @@ def _posted_output_ops(pp_rank, spec_relay, send_msg, recv_msg, **server_args):
 
 
 class TestPPOutputExchangeOrder(CustomTestCase):
+    def test_pp2_prefill_returns_real_sample_without_echo(self):
+        scheduler = SchedulerPPMixin()
+        scheduler.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
+        scheduler.copy_stream_ctx = nullcontext()
+        scheduler.copy_stream = Mock()
+        scheduler.future_map = Mock()
+        scheduler.schedule_stream = Mock()
+        scheduler.forward_stream = Mock()
+        scheduler.device_module = Mock()
+        scheduler._pp_send_dict_to_next_stage = Mock(return_value=[])
+        scheduler._pp_recv_dict_from_prev_stage = Mock()
+        ready = object()
+        packet = PPProxyTensors({"next_token_ids": torch.tensor([73])})
+        queue = deque([(ready, packet)])
+        target = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            reqs=[object()],
+            contains_last_prefill_chunk=True,
+            return_logprob=False,
+            req_pool_indices=torch.tensor([0]),
+            spec_algorithm=SpeculativeAlgorithm.DFLASH,
+            seq_lens=torch.tensor([9888]),
+        )
+        with published_topology(
+            role="scheduler",
+            ranks={"world_rank": 1},
+            pp_size=2,
+            disaggregation_mode="prefill",
+        ):
+            output, result, done, _ = (
+                scheduler._pp_send_recv_and_preprocess_output_tensors(
+                    0,
+                    0,
+                    [target],
+                    [PPBatchMetadata(True)],
+                    queue,
+                    None,
+                    local_output=True,
+                )
+            )
+        self.assertIs(output, packet)
+        self.assertEqual(result.next_token_ids.tolist(), [73])
+        self.assertIs(target.spec_info, result.next_draft_input)
+        self.assertEqual(result.next_draft_input.bonus_tokens.tolist(), [73])
+        self.assertFalse(queue)
+        scheduler.copy_stream.wait_event.assert_called_once_with(ready)
+        scheduler.forward_stream.wait_event.assert_called_once_with(done)
+        done.synchronize.assert_not_called()
+        scheduler._pp_send_dict_to_next_stage.assert_called_once_with(
+            packet.tensors, async_send=True, msg_type="output", ready_event=ready
+        )
+        scheduler._pp_recv_dict_from_prev_stage.assert_not_called()
+
     def test_two_in_flight_output_exchange_does_not_cross_deadlock(self):
         for spec_relay in (False, True):
             with self.subTest(spec_relay=spec_relay):
